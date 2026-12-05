@@ -32,6 +32,15 @@ set(CMAKE_CXX_FLAGS_PROFILE "${CMAKE_CXX_FLAGS_RELEASE}")
 # Use Unicode for all projects.
 add_definitions(-DUNICODE -D_UNICODE)
 
+# flutter_local_notifications_windows (pulled in by flutter_local_notifications)
+# still compiles with the deprecated `/await` and <experimental/coroutine>.
+# Visual Studio 2022 17.14+ / VS 18 turn that deprecation into a hard error
+# (STL1011, C2338), which is what broke the Windows template build on CI while
+# older local toolchains still accepted it. Directory-level definitions are
+# inherited by the plugin subdirectories added below, so this reaches the plugin
+# target without forking it. Remove once the plugin moves to C++20 coroutines.
+add_definitions(-D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+
 # Compilation settings that should be applied to most targets.
 #
 # Be cautious about adding new options here, as plugins use this function by

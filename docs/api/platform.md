@@ -115,6 +115,20 @@ html, body { margin: 0; height: 100%; }
 await platform.setSystemBars({ statusBar: "immersive" });
 ```
 
+**状态不会被保存**：`setSystemBars` 只作用于当前这次前台会话。应用退到后台再回到前台
+（或 Activity 因配置变化被重建）后，系统栏会回到启动配置，需要**重新调用一次**。
+做法：把设置抽成一个函数，在 `app.onLifecycle` 收到 `resumed` 时调用它。
+
+```ts
+async function applyBars() {
+  await platform.setSystemBars({ statusBar: "immersive", statusBarIcons: "light" });
+}
+
+platform.onLifecycle((state) => {
+  if (state === "resumed") void applyBars();
+});
+```
+
 查询当前状态，以及监听用户把隐藏的状态栏划出来：
 
 ```ts
