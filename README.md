@@ -75,7 +75,7 @@ build/mio/windows/My-App/
 | `Mio.share` | 系统分享（文本 / 文件） |
 
 所有调用都是 Promise，错误是 `MioError`（`code` 为符号，`rpcCode` 为 JSON-RPC 数字）。
-完整签名、事件和错误码见 [docs/api.md](docs/api.md)。
+完整签名、事件和错误码见 [docs/api.md](docs/api.md)；文件、视口、Android 能力等分页从那里进入。
 
 除了请求，桥还会推事件：`bridge.state`（连接状态）和原生库的 `nativeApi` 事件。
 心跳每 5 秒一次，4 秒没响应就重连，页面可以据此显示离线状态。
@@ -153,7 +153,7 @@ tools/verification/      手工验证应用（原生 API / 进程 API）
 
 ## 文档
 
-- [API v1](docs/api.md)
+- [API 参考](docs/api.md)
 - [架构](docs/architecture.md)
 - [原生能力](docs/native-extensions.md)
 - [签名](docs/signing.md)

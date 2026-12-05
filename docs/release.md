@@ -32,7 +32,7 @@ Mio 有三个独立演进的版本号：
    - 根目录有 `LICENSE`；
    - `packages/android-tools/THIRD_PARTY_NOTICES.md` 覆盖新增依赖。
 3. **文档**
-   - [API](api.md) 覆盖壳与 SDK 暴露的每个方法（`verify-release.ps1` 按
+   - [API 参考](api.md)（`docs/api/` 下的分页）覆盖壳与 SDK 暴露的每个方法（`verify-release.ps1` 按
      `namespace.method` 精确匹配，`native` / `process` / `window` 映射到
      `nativeApi` / `processApi` / `windowApi`）；
    - 错误码表覆盖代码里出现的所有 `MIO/ FS_/PROCESS_/NATIVE_` 码；

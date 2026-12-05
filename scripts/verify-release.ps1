@@ -64,7 +64,9 @@ Check "CHANGELOG mentions the release" {
 }
 foreach ($doc in @(
   "README.md", "CHANGELOG.md", "LICENSE",
-  "docs/api.md", "docs/architecture.md", "docs/native-extensions.md",
+  "docs/api.md", "docs/api/app.md", "docs/api/files.md", "docs/api/platform.md",
+  "docs/api/android.md", "docs/api/desktop.md", "docs/api/http.md", "docs/api/native.md",
+  "docs/architecture.md", "docs/native-extensions.md",
   "docs/signing.md", "docs/release.md",
   "docs/template-maintenance.md", "docs/index.md", "docs/quickstart.md", "docs/configuration.md"
 )) {
@@ -89,7 +91,9 @@ function Get-PublicApiName([string]$method) {
 Check "every bridge method is documented" {
   $api = Get-Content "shell/lib/src/api.dart" -Raw
   $sdk = Get-Content "packages/api/src/index.ts" -Raw
-  $docs = Get-Content "docs/api.md" -Raw
+  # The API reference is split into pages; every method must be documented in one.
+  $docs = (Get-Content "docs/api.md" -Raw) + [Environment]::NewLine +
+    ((Get-ChildItem "docs/api" -Filter *.md | ForEach-Object { Get-Content $_.FullName -Raw }) -join [Environment]::NewLine)
   $methods = @()
   $methods += [regex]::Matches($api, "case '([a-zA-Z]+\.[a-zA-Z]+)'") |
     ForEach-Object { $_.Groups[1].Value }
@@ -106,7 +110,9 @@ Check "every bridge method is documented" {
 }
 
 Check "every error code is documented" {
-  $docs = Get-Content "docs/api.md" -Raw
+  # The API reference is split into pages; every method must be documented in one.
+  $docs = (Get-Content "docs/api.md" -Raw) + [Environment]::NewLine +
+    ((Get-ChildItem "docs/api" -Filter *.md | ForEach-Object { Get-Content $_.FullName -Raw }) -join [Environment]::NewLine)
   $codes = @()
   foreach ($file in Get-ChildItem "shell/lib/src/*.dart") {
     $codes += [regex]::Matches((Get-Content $file.FullName -Raw), "MioApiException\(\s*'([A-Z_]+)'") |
