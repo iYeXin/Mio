@@ -52,7 +52,9 @@ Android：
 2. `MioPlatformAndroid` 通过 MethodChannel 把 `assets/mio/app.asar` 复制到 app data；
 3. `AsarArchive.open` 读取 `mio-manifest.json`；
 4. 启动 `MioServer`（HTTP + WebSocket）；
-5. 创建 WebView，加载 `http://127.0.0.1:<port>/`。
+5. 创建 WebView，先加载 `/__mio__/open?__mio_token=…`：该校验 token、写
+   `__mio_token` cookie、302 到 `/`；页面只有在请求已带 token（cookie 或 query）
+   时才被注入 `__MIO_BOOT__.token`。
 
 Windows：
 
@@ -71,7 +73,7 @@ Dev 模式：shell 读取 `MIO_DEV_URL`（Windows）或 `mio.devUrl` intent extr
 
 - `/__mio__/rpc`：WebSocket 升级（token + Origin 校验）；
 - `/__mio__/bootstrap.js`：从 asar 读取；
-- `/__mio__/blob`：二进制读写（token 校验、Range、流式写盘）；
+- `/__mio__/blob`：二进制读写（token 或 ticket 校验、Range、流式写盘）；
 - `/__mio__/health`：健康检查；
 - 其他路径：asar 静态文件；HTML 响应会注入：
   ```html
@@ -86,7 +88,15 @@ base64 放大，也不会让大 payload 阻塞 WebSocket 解析。
 
 - 只绑定 `127.0.0.1`；
 - 每次启动生成 32 字节随机 token；
+- **token 不出现在任何人都能取的响应里**：origin 端口由应用 id 推导（`origin.dart`，
+  为了 storage 稳定），同机进程能猜到端口，所以壳先加载 `/__mio__/open?__mio_token=…`，
+  该路由校验 token 后写 cookie 并 302 到 `/`；`/` 只有在请求本身已出示 token
+  （cookie 或 query）时才把 token 注入 `__MIO_BOOT__`。猜中端口拿不到桥；
 - Origin 只允许自身 origin 和 dev origin；
+- blob URL 不携带桥 token：`fs.url()` 让服务端签发一个只绑定该文件、5 分钟过期的
+  ticket，页面把它放进 `<img src>` / `<a download>` 也不会泄漏桥凭证；带 ticket 的
+  请求忽略 `path` 参数，URL 被换路径也读不到别的文件；
+- 写入先落唯一命名的 `.part` 再原子重命名，并发写同一路径不会产生半成品；
 - asar 路径标准化，拒绝 `..` / 绝对路径 / link / unpacked；
 - 静态响应加 `X-Content-Type-Options: nosniff` 等头。
 

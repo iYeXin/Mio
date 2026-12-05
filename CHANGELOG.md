@@ -3,6 +3,86 @@
 本文件记录 Mio 的对外变更。版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)；
 `MIO_API_VERSION`（桥契约）与 CLI 版本分开演进，见 [docs/release.md](docs/release.md)。
 
+## 未发布
+
+- **桥 token 不再随页面公开**：origin 端口由应用 id 推导（为了 storage 稳定），同机其他
+  进程猜得到端口，之前可以直接 `GET /` 从 `window.__MIO_BOOT__` 里拿到 token，进而接管
+  桥。现在壳先加载 `/__mio__/open?__mio_token=…`，该路由校验 token、写 `__mio_token`
+  cookie 并 302 到 `/`；页面 HTML 只在请求本身已出示 token（cookie 或 query）时才注入
+  `__MIO_BOOT__.token`。猜中端口拿到的是一份没有凭证的页面；
+- 兼容两个方向：旧应用（bootstrap 只认 `boot.token`）在新壳上仍工作，因为握手先设
+  cookie，页面照旧带 token；新应用（bootstrap 先读 `boot.token`、没有则读 cookie）在旧壳
+  上也工作，因为旧壳一直注入 token；
+- 直接用浏览器打开 `http://127.0.0.1:<端口>/` 仍能看到页面，但 `window.Mio` 不会出现；
+  调试请用 `mio dev`，或在同一个壳里先访问握手 URL；
+- **`fs` 的二进制改成 Web 标准类型**：新增 `fs.open()`（返回标准 `Response`，`200` / `206`）、
+  `fs.stream()`、`fs.blob()`、`fs.bytes()`、`fs.save()`，`readBytes` / `writeBytes` /
+  `blobUrl` 标记为旧写法。大文件不再整块进 JS 堆，`Range` 与 `AbortSignal` 直接可用，
+  HTTP 状态映射成符号码（403 → `FS_FORBIDDEN`、404 → `FS_NOT_FOUND`、416 → `BAD_REQUEST`），
+  新增错误码 `MIO_ABORTED`；
+- **blob URL 不再携带桥 token**：新增 `fs.url()`，由壳签发只绑定该文件、5 分钟过期的
+  ticket；带 ticket 的请求忽略 `path`，URL 泄漏也换不到别的文件。旧壳没有该 RPC 时会
+  回落到原来的 `blobUrl`，旧应用不受影响；
+- blob 响应改成真实的 `Content-Type`（按扩展名），`<img>` / `<video>` 可以直接播放；
+  越界的 `Range` 按 RFC 9110 返回 `416`；
+- 写入改成每次唯一命名的 `.part` 且按路径串行化：并发写同一路径不再交错，也不会因为
+  `exists` 与 `rename` 竞态而报错；
+- `@iyexin/mio-api` 补了 14 个测试（之前 `node --test` 一个用例都没有），覆盖读取、
+  范围、错误码、取消与写入，用真实 HTTP 服务器验证端点契约；
+- **Android 对话框语义修正**：`dialog.saveFile` 不再抛内部异常，Android 上明确返回
+  `UNSUPPORTED`（SAF 不给可写路径）；新增 `dialog.saveBytes(name, data, { mimeType? })`，
+  选好位置后立刻写入，两端一致地返回 `true` / `false`；`dialog.openDirectory` 在 Android
+  上明确 `UNSUPPORTED`（它返回的 `content://` 树 URI 任何 `fs.*` 都读不了）；所有对话框
+  失败统一成 `DIALOG_FAILED`；
+- **通知不再静默失败**：`notify.send` / `notify.progress` 返回真实的 `requested`；权限被
+  拒时推送 `notify.denied` 事件（新增 `notify.onDenied`）；并发通知由单槽位改成队列，
+  不再互相覆盖；`notify.progress` 也会检查权限；
+- 通知小图标改用专用单色 vector drawable，不再拿 launcher 自适应图标当小图标；
+- `media.saveImage` 按扩展名写入正确的 MIME（不再一律 `image/png`），异常时清理
+  `IS_PENDING` 条目；`storage.status(type)` 检查请求的类型，不再只看图片；
+- `app.paths.external` 改用 `path_provider`，不再依赖可能不存在的 `EXTERNAL_STORAGE`
+  环境变量；Android 清单补了 `mailto` 的 `<queries>`，并删除约 140 行已废弃的 Kotlin
+  图片选择实现；`android.minSdk` 现在会真正写进 APK 的 `<uses-sdk>`（只允许在模板
+  最低版本之上调高）；
+- 文档：README 的原生库示例改成真实签名；`docs/release.md` 对齐 0.2.15 的版本模型、
+  模板分发方式与测试数量；`docs/api.md` 把 `windowApi.minimize/maximize/restore`、
+  `windowApi.focus/blur` 拆成独立条目；
+- `scripts/verify-release.ps1` 的 API 文档覆盖检查从「方法名子串匹配」改为精确匹配
+  `namespace.method`（并按 `nativeApi` / `processApi` / `windowApi` 映射公开名），
+  同时覆盖 `@iyexin/mio-api` 导出的方法；
+- **能力声明与构建期清单裁剪**：`mio.config.json` 新增 `capabilities`。声明之后，模板里
+  没有被声明的可裁剪权限（通知、媒体读写、前台服务）和 `<service>` 会在构建时从
+  `AndroidManifest.xml` 移除；不声明时模板原样保留，旧项目行为不变。同一个模板实测：
+  默认 8 个权限 + 1 个 service，`capabilities: {}` 只剩 `INTERNET`；
+- AXML 编辑器现在能增删元素（`<uses-permission>`、`<service>`）。新增属性时要求模板的
+  resource map 里有对应 ID，缺少时构建报错，而不是静默写出一条 Android 读不到的属性；
+- `mio-manifest.json` 记录 `capabilities`，页面可读 `app.info().capabilities`；
+  `features.notify` / `features.storage` 按声明报告，`capabilities: {}` 时不再谎报可用；
+- `capabilities.foreground` 会一并打开 `android.foregroundService` 这个运行时门控，
+  两个开关不会互相打架；
+- **新增 `permissions` 命名空间**：`permissions.status()` / `request()` / `openSettings()`，
+  名称与 `capabilities` 同一套词汇（`notifications`、`media.images`、`media.video`、
+  `media.save`），状态区分 `granted` / `denied` / `permanentlyDenied` / `notApplicable`。
+  Android 侧用一条队列串行化系统对话框，不再让两个请求互相覆盖；未声明的能力直接返回
+  `notApplicable`，不弹注定失败的对话框；
+- **通知改用 `flutter_local_notifications`**：删掉壳体里约 200 行手写的
+  `Notification.Builder`、channel 创建和权限队列，改由插件负责。频道名与重要性保持不变
+  （`mio` default、`mio.progress` low），`requested` 与 `notify.denied` 的语义也不变；
+  插件合并进来的 `VIBRATE` 权限纳入能力裁剪，关掉通知能力时一起移除；
+- 模板的 Gradle 配置增加 core library desugaring（插件要求），Android 模板体积约 +0.2 MB；
+- **`shell.openPath` 支持 Android**：改用 `open_filex`，通过它的 FileProvider 把沙箱文件交给
+  系统默认程序（Windows 仍走原来的 ShellExecute 路径）。插件净增的
+  `READ_MEDIA_AUDIO` 已加入能力裁剪白名单，声明 `capabilities` 的应用不会带上它；
+- **错误码收敛**：路径不存在统一报 `FS_NOT_FOUND`（`readText` / `rename` 之前报 `FS_ERROR`），
+  `stat` / `exists` / `remove` 仍是查询语义；
+- **事件类型化**：新增 `MioEventMap`，`Mio.on/off/once` 按事件名推导参数类型；新增
+  `Mio.onState`、`app.onLifecycle`、`app.onBack`（返回 `true` 自动 `consumeBack`）、
+  `processApi.onError`；
+- **能力类型化**：`AppInfo.capabilities` 现在是 `MioCapabilityGraph`，不再是 `Record<string, unknown>`；
+- 构建期加了清单**事后校验**：`injectApk` 之后重新读回 `AndroidManifest.xml`，按能力计划断言
+  该加的权限加上了、该删的权限和 `<service>` 删掉了；模板与配置不一致时直接构建失败，
+  不再静默产出缺权限的 APK。
+
 ## 0.2.15 — 2026-11-20
 
 - **启动主题**：`window.theme`（`system` / `light` / `dark`）。壳在页面代码执行前解析它，

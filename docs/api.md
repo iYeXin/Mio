@@ -58,7 +58,7 @@ window.__MIO__; // { platform: "android" | "windows", apiVersion: "1.0.0", theme
 
 | 方法 | 返回 |
 |---|---|
-| `app.info()` | `{ id, name, version, title, platform, apiVersion, templateVersion, dev, startedAt, uptimeMs, features }` |
+| `app.info()` | `{ id, name, version, title, platform, apiVersion, templateVersion, dev, startedAt, uptimeMs, features, capabilities? }` |
 | `app.paths()` | `{ data, app, native, install, temp }`；Windows 另有 `home` / `desktop` / `documents` / `downloads` / `pictures` / `music` / `videos`，Android 有 `external` |
 | `app.log(level, message)` | 追加到 `logs/mio.log`（约 1 MB 轮转），返回 `{ path }` |
 | `app.consumeBack()` | 告知壳这次返回已由页面处理 |
@@ -72,12 +72,18 @@ window.__MIO__; // { platform: "android" | "windows", apiVersion: "1.0.0", theme
 | `features.native` | `nativeApi` 可用 |
 | `features.process` | `processApi` 可用（Windows） |
 | `features.window` | 窗口控制可用 |
-| `features.notify` | 通知可用（Android） |
+| `features.notify` | 通知可用（Android，且构建时声明了 `notifications` 能力） |
 | `features.media` | 相册/文件选择可用 |
-| `features.foreground` | 前台服务可用（Android 且配置声明 `android.foregroundService`） |
-| `features.storage` | 存储权限查询可用（Android） |
+| `features.foreground` | 前台服务可用（Android 且配置声明 `android.foregroundService` 或 `capabilities.foreground`） |
+| `features.storage` | 存储权限查询可用（Android，且声明了 `media.read`） |
 | `features.tray` | 托盘可用（Windows） |
 | `features.share` | 系统分享可用 |
+
+`capabilities` 是构建时写进归档的能力声明（`mio.config.json` 的 `capabilities`）：
+
+- **不写**该字段时它不出现，`features` 报告平台默认能力，行为与旧版本一致；
+- **写了**就是权威：声明里没有的能力会在构建时从 APK 清单里裁掉，这里也不再报告可用。
+  例如 `capabilities: {}` 会让 `features.notify` 与 `features.storage` 都是 `false`。
 
 ## platform
 
@@ -229,12 +235,15 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncBars);
 
 | 方法 | 说明 |
 |---|---|
-| `fs.readText(path)` | 读 UTF-8 文本 |
-| `fs.writeText(path, text)` | 写 UTF-8 文本，自动建父目录 |
+| `fs.readText(path)` | 读 UTF-8 文本（走 RPC，无额外请求） |
+| `fs.writeText(path, text)` | 写 UTF-8 文本，自动建父目录，原子写 |
 | `fs.appendText(path, text)` | 追加文本，文件不存在时创建 |
-| `fs.readBytes(path)` | 读二进制，返回 `Uint8Array`（走 blob 端点） |
-| `fs.writeBytes(path, data)` | 写 `Uint8Array` / `ArrayBuffer`（走 blob 端点） |
-| `fs.blobUrl(path)` | 返回可用于 `fetch()` 的 blob URL（支持 Range） |
+| `fs.open(path, options?)` | 打开文件，返回标准 `Response`（`200` / `206`） |
+| `fs.stream(path, options?)` | 返回 `ReadableStream<Uint8Array>`，不占内存 |
+| `fs.blob(path, options?)` | 返回 `Blob`（Chromium 对大文件落磁盘） |
+| `fs.bytes(path, options?)` | 返回 `Uint8Array` |
+| `fs.save(path, data)` | 写 `Blob` / `ArrayBuffer` / TypedArray，原子写 |
+| `fs.url(path)` | 给 `<img>` / `<video>` / `<a download>` 用的短时 URL |
 | `fs.list(path?)` | 返回 `FileEntry[]` |
 | `fs.stat(path)` | 返回 `FileStat \| null` |
 | `fs.mkdir(path)` | 递归创建目录 |
@@ -242,16 +251,54 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncBars);
 | `fs.rename(from, to)` | 重命名 |
 | `fs.copy(from, to)` | 复制文件或目录 |
 | `fs.exists(path)` | 是否存在 |
+| `fs.readBytes` / `fs.writeBytes` / `fs.blobUrl` | 旧写法，分别用 `bytes` / `save` / `url` |
 
 绝对路径默认拒绝。通过 `dialog.openFile` / `openFiles` / `saveFile` / `openDirectory`
 选过的路径会获得本次运行的授权，之后可以直接使用：
 
 ```ts
 const target = await dialog.saveFile("score.png");
-if (target) await fs.writeBytes(target, png);
+if (target) await fs.save(target, png);
 ```
 
 目录授权覆盖子路径，应用退出后失效。
+
+### 读取二进制
+
+`fs.open` 返回的是标准 `Response`，所以 `body` / `blob()` / `text()` / `arrayBuffer()`
+都能直接用，不再需要"先整块读进内存"：
+
+```ts
+// 流式读，边读边处理
+const res = await fs.open("video/clip.mp4");
+for await (const chunk of res.body!) {
+  hash.update(chunk);
+}
+
+// 只读前 1 MB
+const head = await fs.open("big.bin", { range: "0-1048575" }); // 206 + Content-Range
+
+// 交给 <img> / <video>：短时 URL，不带桥 token
+el.src = await fs.url("media/cover.png");
+
+// 取消了就真的停止
+const controller = new AbortController();
+await fs.stream("big.bin", { signal: controller.signal });
+controller.abort(); // 迭代器以 MIO_ABORTED 结束
+
+// 写：Blob 会被浏览器直接送到网络层，不先进 JS 堆
+await fs.save("backup.zip", await (await fetch(zipUrl)).blob());
+```
+
+`options` 支持 `range`、`headers`、`signal`。`open()` 在 `403` / `404` / `416` / `5xx`
+时**抛错**（`FS_FORBIDDEN` / `FS_NOT_FOUND` / `BAD_REQUEST` / `FS_ERROR`），
+只有 `200` / `206` 才返回 `Response`——与其它 API 一样，错误只有一种表达。
+`Response` 的 body 只能消费一次，需要多次读取时先 `await res.blob()`。
+
+失败语义统一：**路径不存在**一律 `FS_NOT_FOUND`（`readText` / `list` / `copy` / `rename` /
+`open` 都是），其它 I/O 失败才是 `FS_ERROR`。`stat` / `exists` / `remove` 是查询语义，
+用 `null` / `false` 表示不存在，不抛错。
+
 
 ### 二进制传输
 
@@ -260,16 +307,21 @@ if (target) await fs.writeBytes(target, png);
 ```text
 GET|HEAD /__mio__/blob?token=<token>&path=<path>   读取（支持 Range）
 POST|PUT /__mio__/blob?token=<token>&path=<path>   写入请求体
+GET|HEAD /__mio__/blob?ticket=<ticket>             读取，URL 自带凭证
 ```
 
 - token 与 WebSocket 相同，每次启动随机生成；
+- `ticket` 由 `fs.url()` 签发：只绑定一个文件、5 分钟后失效、**不携带桥 token**，
+  所以可以安全地放进 DOM；带了 `ticket` 时 `path` 参数被忽略，URL 泄漏也不能换文件；
 - 路径规则与 `fs.*` 一致；
-- 支持 `Range`，返回 `206` 与 `Content-Range`；
-- 上传流式写盘，不把整个文件读进内存；
+- 支持 `Range`，返回 `206` 与 `Content-Range`；越界的 `bytes=` 返回 `416`；
+- 响应带真实 `Content-Type`（按扩展名），`<img>` / `<video>` 可以直接播放；
+- 上传流式写盘，不把整个文件读进内存；先写唯一命名的 `.part` 再原子重命名，
+  因此并发写同一路径不会互相覆盖半成品；
 - dev 模式下跨 origin 请求带 CORS 头，仅允许已注册的 origin。
 
-`@iyexin/mio-api` 已封装为 `fs.readBytes` / `fs.writeBytes` / `fs.blobUrl`；底层也可
-直接用 `window.Mio.readBlob` / `writeBlob` / `blobUrl`。
+`@iyexin/mio-api` 已封装为 `fs.open` / `stream` / `blob` / `bytes` / `save` / `url`；
+底层也可直接用 `window.Mio.readBlob` / `writeBlob` / `blobUrl`（后者带 token，仅适合程序内使用）。
 
 ## dialog
 
@@ -277,12 +329,24 @@ POST|PUT /__mio__/blob?token=<token>&path=<path>   写入请求体
 
 | 方法 | 说明 |
 |---|---|
-| `dialog.openFile(extensions?)` | 选择文件，返回路径或 `null` |
+| `dialog.openFile(extensions?)` | 选择文件，复制进沙箱，返回沙箱相对路径或 `null` |
 | `dialog.openFiles(extensions?)` | 多选，返回路径数组（取消时为空） |
-| `dialog.openDirectory()` | 选择目录，返回路径或 `null` |
-| `dialog.saveFile(suggestedName?)` | 选择保存位置，返回路径或 `null` |
+| `dialog.openDirectory()` | 选择目录（桌面端），返回绝对路径或 `null` |
+| `dialog.saveFile(suggestedName?)` | 选择保存位置（桌面端），返回绝对路径或 `null` |
+| `dialog.saveBytes(suggestedName, data, { mimeType? })` | 选择保存位置并**立即写入**，返回 `true` / `false`（取消） |
 
-返回的路径自动获得 `fs` 读写授权。
+平台差异：
+
+- **Android 没有"可写路径"**：Storage Access Framework 只给 URI，必须当场写入。所以
+  Android 上 `saveFile` 抛 `UNSUPPORTED`，`saveBytes` 才是可用的保存方式；
+- `saveBytes` 的字节经桥以 base64 传输，**上限 32 MB**，适合文档和图片。大文件先
+  `fs.save` 进沙箱，再用 `share.file` 交给系统；
+- **Android 没有可用的目录句柄**：`openDirectory` 返回的是 `content://` 树 URI，任何
+  `fs.*` 都读不了，所以它在 Android 上抛 `UNSUPPORTED`；需要目录内容就逐个 `openFiles`；
+- 所有对话框失败（含平台实现缺失）都抛 `DIALOG_FAILED`，不再泄漏底层异常。
+
+`openFile` / `openFiles` 返回的路径自动获得 `fs` 读写授权；`saveBytes` 桌面端写入的
+文件同样会获得授权。
 
 ## tray（Windows）
 
@@ -314,7 +378,7 @@ Android 走 `Intent.ACTION_SEND`，Windows 走系统分享面板。
 | 方法 | 说明 |
 |---|---|
 | `shell.openExternal(url)` | 只允许 http/https/mailto |
-| `shell.openPath(path)` | 用默认程序打开沙箱文件（Windows） |
+| `shell.openPath(path)` | 用默认程序打开沙箱文件（Windows、Android） |
 | `shell.reveal(path)` | 在资源管理器中定位文件/目录（Windows） |
 
 ## http
@@ -371,9 +435,20 @@ await http.onRequest(async (request) => {
 
 | 方法 | 说明 |
 |---|---|
-| `notify.send({ title, body?, id? })` | 系统通知（Android）；Android 13+ 首次调用请求权限，立即返回 |
-| `notify.progress({ id?, title?, text?, progress, max? })` | 常驻进度通知 |
+| `notify.send({ title, body?, id? })` | 系统通知（Android）；Android 13+ 首次调用请求权限，立即返回 `{ id, requested? }` |
+| `notify.progress({ id?, title?, text?, progress, max? })` | 常驻进度通知，同样返回 `{ id, requested? }` |
 | `notify.cancel(id)` | 取消通知 |
+
+`requested: true` 表示这条通知要等用户在系统弹窗里授权后才会出现。用户拒绝时不会
+再有返回值可拿，改为推送事件：
+
+```ts
+notify.onDenied(({ id }) => console.warn("通知被拒绝", id));
+```
+
+| 事件 | 数据 |
+|---|---|
+| `notify.denied` | `{ id }` |
 
 ## media
 
@@ -383,14 +458,53 @@ await http.onRequest(async (request) => {
 | `media.pickImages({ max? })` | 多选；Android 13+ 走系统 Photo Picker，取消时返回空数组 |
 | `media.saveImage({ path, album? })` | 把沙箱图片写入系统相册 `Pictures/<album>`（默认 `Mio`），返回 `{ uri, name, album, path? }` |
 
-`pickImage` 返回的 `path` 相对沙箱，可直接交给 `fs.readBytes` / `fs.blobUrl`。
+`pickImage` 返回的 `path` 相对沙箱，可直接交给 `fs.blob` / `fs.stream` / `fs.url`。
 `saveImage` 在 Android 10+ 不需要存储权限。
+
+## permissions
+
+运行时权限的统一入口。名称与 `mio.config.json` 的 `capabilities` 一致，页面不需要知道
+Android 哪个版本拆分过哪个权限。
+
+| 名称 | 对应权限 |
+|---|---|
+| `notifications` | `POST_NOTIFICATIONS`（Android 13+；更低版本视为已授予） |
+| `media.images` | `READ_MEDIA_IMAGES`（13+）/ `READ_EXTERNAL_STORAGE`（≤12） |
+| `media.video` | `READ_MEDIA_VIDEO`（13+）/ `READ_EXTERNAL_STORAGE`（≤12） |
+| `media.save` | `WRITE_EXTERNAL_STORAGE`（≤28）；29+ 不需要权限 |
+
+| 方法 | 返回 |
+|---|---|
+| `permissions.status(name?)` | 单个 `PermissionState`；不传名字时返回 `{ notifications, "media.images", … }` |
+| `permissions.request(name)` | 弹过系统对话框之后的 `PermissionState` |
+| `permissions.openSettings()` | 打开本应用的系统设置页 |
+
+`PermissionState`：
+
+| 值 | 含义 |
+|---|---|
+| `granted` | 已授予 |
+| `denied` | 被拒绝，还可以再次询问 |
+| `permanentlyDenied` | 用户选了"不再询问"，只能去设置页改；`status` 分辨不出来，只有 `request` 能 |
+| `notApplicable` | 这个应用没声明该能力（权限在构建时被裁掉），或平台没有运行时权限 |
+
+```ts
+const state = await permissions.status("notifications");
+if (state === "denied") {
+  const after = await permissions.request("notifications");
+  if (after === "permanentlyDenied") await permissions.openSettings();
+}
+```
+
+拒绝是正常结果，不抛错；只有未知名称（`BAD_REQUEST`）或通道异常（`PERMISSION_FAILED`）才
+会拒绝。声明了 `capabilities` 的应用，未声明的权限直接返回 `notApplicable`，不会弹出一个
+注定失败的对话框。
 
 ## storage
 
 | 方法 | 返回 |
 |---|---|
-| `storage.status()` | `{ granted, scoped }` |
+| `storage.status(type?)` | `{ granted, scoped }`，`type` 为 `"images"`（默认）或 `"video"` |
 | `storage.request({ type?: "images" \| "video" })` | 申请相册读取权限，返回同样的状态 |
 
 Android 13+ 使用 `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`，更老的系统使用
@@ -561,7 +675,9 @@ await processApi.exec({ path: "sidecar/tool.exe", args: ["--json"], stdin: "\n" 
 |---|---|
 | `windowApi.state()` | `{ supported, x, y, width, height, isMaximized, isFullScreen }` |
 | `windowApi.setTitle(title)` | 设置窗口标题 |
-| `windowApi.minimize()` / `maximize()` / `restore()` | 最小化 / 最大化 / 还原 |
+| `windowApi.minimize()` | 最小化 |
+| `windowApi.maximize()` | 最大化 |
+| `windowApi.restore()` | 还原 |
 | `windowApi.close()` | 关闭窗口 |
 | `windowApi.center()` | 居中 |
 | `windowApi.moveTo(x, y)` | 移动窗口 |
@@ -575,7 +691,8 @@ await processApi.exec({ path: "sidecar/tool.exe", args: ["--json"], stdin: "\n" 
 | `windowApi.setVisible(bool)` | 显示/隐藏 |
 | `windowApi.setMenuBarVisible(bool)` | 原生菜单栏显隐 |
 | `windowApi.setHasShadow(bool)` | DWM 阴影；无边框窗口下带小圆角 |
-| `windowApi.focus()` / `blur()` | 聚焦 / 失焦 |
+| `windowApi.focus()` | 聚焦 |
+| `windowApi.blur()` | 失焦 |
 | `windowApi.fitToWorkArea({ margin? })` | 缩进可用桌面区域 |
 | `windowApi.onState(handler)` | 移动/缩放/最大化后推送 `window.state` |
 
@@ -623,6 +740,18 @@ Mio.on("app.backPressed", () => {
 ```json
 { "jsonrpc": "2.0", "method": "event", "params": { "name": "app.lifecycle", "data": { "state": "paused" } } }
 ```
+
+`Mio.on` 按事件名推导 handler 参数类型；常用的几个还有解包后的便捷入口：
+
+| 便捷入口 | 等价事件 | 参数 |
+|---|---|---|
+| `Mio.onState(handler)` | `bridge.state` | `state: "connecting" \| "open" \| "closed"` |
+| `app.onLifecycle(handler)` | `app.lifecycle` | `state: string` |
+| `app.onBack(handler)` | `app.backPressed` | `{ canGoBack }`；返回 `true` 表示页面已处理，壳不会再走历史 |
+| `processApi.onError(handler)` | `process.error` | `{ id, pid, stream, message }` |
+
+`app.onBack` 的 handler 要在 400 ms 内给出答案（壳的等待窗口），所以只做同步判断；要异步
+处理就先自己 `consumeBack()`。
 
 ## 错误
 
@@ -674,12 +803,14 @@ Promise 以 `MioError` 拒绝，带 `code`、`message`、`data`。`code` 是稳�
 | `DIALOG_FAILED` | 系统文件选择器打开或返回失败 |
 | `STORAGE_DENIED` | 没有写入共享存储的权限 |
 | `STORAGE_ERROR` | 存储权限查询/申请失败 |
+| `PERMISSION_FAILED` | 权限查询/申请/打开设置页失败 |
 | `FOREGROUND_FAILED` | 前台服务启动/停止失败 |
 | `TRAY_ICON_MISSING` | 托盘图标不存在 |
 | `SHARE_FAILED` | 分享失败 |
 | `SHARE_FILE_MISSING` | 要分享的文件不存在 |
 | `FORBIDDEN` | 配置未声明该能力 |
 | `MIO_TIMEOUT` | 调用超时（30 秒） |
+| `MIO_ABORTED` | 调用被 `AbortSignal` 取消 |
 | `MIO_DISCONNECTED` | WebSocket 断开 |
 
 ## 版本兼容
@@ -698,6 +829,9 @@ Shell 启动时校验：主版本必须相同，运行时版本必须 ≥ 要求
 - 窗口尺寸和位置用逻辑像素，物理像素 = 逻辑值 × `platform.viewport().scale`；
 - `fs` 不跟随 symlink，不提供 watch；
 - blob 端点只绑定 `127.0.0.1`；
+- 桥的 token 只经启动握手（`/__mio__/open` → cookie）下发：origin 端口由应用 id
+  推导，可被同机其他进程猜到，token 猜不到；没有 cookie 的浏览器直接打开
+  `http://127.0.0.1:<端口>/` 只会得到页面，`window.Mio` 不会出现；
 - `processApi` 只支持 Windows；
 - `nativeApi` 只支持标量调用与标量事件，加载后不能卸载，原生段错误会结束整个应用；
 - `nativeApi` 只在 `mio build` 的产物里可用，dev 模式没有应用归档。

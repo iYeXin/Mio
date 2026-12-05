@@ -88,14 +88,16 @@ build/mio/windows/My-App/
 应用可以带自己的 `.so` / `.dll`，壳按需加载：
 
 ```js
-const lib = await Mio.nativeApi.load("demo");
-await Mio.nativeApi.call(lib, "mio_add", [2, 3]); // 5
-await Mio.nativeApi.start(lib, { tick: 250 }, (event, payload) => {
-  console.log(event, payload);
-});
+import { nativeApi } from "@iyexin/mio-api";
+
+const lib = await nativeApi.load("demo");
+await nativeApi.call(lib.handle, "mio_add", "i32(i32,i32)", [2, 3]); // 5
+await nativeApi.start(lib.handle, JSON.stringify({ interval: 250 }));
+nativeApi.onEvent(({ handle, event, a, b, c }) => console.log(handle, event, a, b, c));
 ```
 
-支持的调用签名是固定的一组标量组合（`i32` / `f64` / `str` / `void`），
+支持的调用签名是固定的一组标量组合（参数 `i32` / `i64` / `f64` / `str`，
+返回 `void` / `i32` / `i64` / `f64`，最多三个参数），
 入口是 `mio_start(sink, config)` 和 `mio_event`。原生库跑在独立 isolate 里，
 主线程和桥不受阻塞。示例和编译脚本在 [examples/native-demo](examples/native-demo/README.md)。
 
