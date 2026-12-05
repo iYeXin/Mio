@@ -335,7 +335,14 @@ class MioServer {
 
       try {
         final location = request.uri.queryParameters['location'] ?? 'sandbox';
-        resolved = api.resolveLocationPath(location, requested);
+        // A collection has no file path: reads export the row into a staging
+        // file, writes land there and are committed into the collection after
+        // the upload completes.
+        resolved = await api.blobPath(
+          location,
+          requested,
+          forWrite: request.method == 'POST' || request.method == 'PUT',
+        );
       } on MioApiException catch (error) {
         request.response.statusCode = HttpStatus.forbidden;
         request.response.write(error.message);
@@ -350,6 +357,7 @@ class MioServer {
     }
     if (request.method == 'POST' || request.method == 'PUT') {
       await _receiveBlob(request, resolved, origin);
+      await api.commitBlobWrite(resolved);
       return;
     }
 

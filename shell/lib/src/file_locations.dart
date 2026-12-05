@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 
 import 'errors.dart';
 import 'known_folders.dart';
+import 'media_store.dart';
 
 /// A place files live, addressed by name instead of by raw path.
 ///
@@ -42,13 +43,14 @@ class MioLocation {
 ///
 /// The sandbox always exists. On Windows the user's `Downloads`, `Pictures` and
 /// `Documents` are added when the shell can resolve them, plus any directory
-/// attached at runtime. Android media collections are added by the runtime
-/// implementation in a later step.
+/// attached at runtime. Android media collections are added when the runtime
+/// has a MediaStore client that supports them (API 29+).
 class MioLocations {
   MioLocations({
     required String sandboxRoot,
     required String platformName,
     KnownFolders? folders,
+    MediaStoreClient? mediaStore,
   })  : _platformName = platformName,
         _folders = folders ??
             (platformName == 'windows'
@@ -61,6 +63,21 @@ class MioLocations {
       readable: true,
       writable: true,
     ));
+    if (platformName == 'android' && mediaStore != null && mediaStore.supported) {
+      const uris = <String, String>{
+        'pictures': 'content://media/external/images/media',
+        'downloads': 'content://media/external/downloads',
+      };
+      for (final entry in uris.entries) {
+        _entries.add(MioLocation(
+          name: entry.key,
+          kind: 'collection',
+          uri: entry.value,
+          readable: true,
+          writable: true,
+        ));
+      }
+    }
     if (platformName == 'windows') {
       for (final name in const <String>['downloads', 'pictures', 'documents']) {
         final root = _folders.path(name);

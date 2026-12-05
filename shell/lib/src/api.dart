@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'app_manifest.dart';
 import 'file_locations.dart';
 import 'known_folders.dart';
+import 'media_store.dart';
 import 'asar.dart';
 import 'atomic_file.dart';
 import 'errors.dart';
@@ -53,15 +54,24 @@ class MioApi with WidgetsBindingObserver {
     required this.platformName,
     required this.windowActions,
     KnownFolders? knownFolders,
+    MediaStoreClient? mediaStore,
     this.asar,
   })  : _fsRoot = Directory(p.join(dataDir.path, 'app')),
         platformActions = createPlatformActions(platformName) {
     WidgetsBinding.instance.addObserver(this);
     _fsRoot.createSync(recursive: true);
+    _mediaStore = mediaStore ??
+        (platformName == 'android'
+            ? ChannelMediaStore(
+                supported: true,
+                cacheDir: p.join(dataDir.path, 'tmp'),
+              )
+            : null);
     _locations = MioLocations(
       sandboxRoot: _fsRoot.path,
       platformName: platformName,
       folders: knownFolders,
+      mediaStore: _mediaStore,
     );
     _processManager = MioProcessManager(
       // Sidecars may only live next to the installed executable or inside the
@@ -107,6 +117,8 @@ class MioApi with WidgetsBindingObserver {
   final AsarArchive? asar;
   final Directory _fsRoot;
   late final MioLocations _locations;
+  late final MediaStoreClient? _mediaStore;
+  final Map<String, List<String>> _pendingUploads = <String, List<String>>{};
 
   /// Devtools are available when configured explicitly, otherwise in dev only.
   bool get devTools => manifest.devTools ?? (asar == null);
@@ -1237,8 +1249,54 @@ class MioApi with WidgetsBindingObserver {
   String resolveLocationPath(String location, String path) =>
       _locations.pathFor(location, path);
 
+  MediaStoreClient _requireMediaStore(MioLocation location) {
+    final store = _mediaStore;
+    if (store == null) {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'The ${location.name} collection is not available on this platform',
+      );
+    }
+    return store;
+  }
+
+  String _tempPath(String kind) {
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    return p.join(dataDir.path, 'tmp', '$kind-$stamp.part');
+  }
+
+  Future<void> _deleteQuietly(String path) async {
+    try {
+      await File(path).delete();
+    } on FileSystemException {
+      // Already gone.
+    }
+  }
+
+  String _mediaModified(MediaEntry row) {
+    final millis = row.modified;
+    if (millis == null) return '';
+    return DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true).toIso8601String();
+  }
+
   Future<Object?> _filesList(Map<String, dynamic> params) async {
     final location = _requireLocation(params);
+    final subpath = _optionalString(params, 'path') ?? '';
+    if (location.kind == 'collection') {
+      final rows = await _requireMediaStore(location).list(location.name, subpath);
+      return rows
+          .map((row) => <String, Object?>{
+                'name': row.name,
+                'path': row.name,
+                'location': location.name,
+                'type': 'file',
+                'size': row.size,
+                'modified': _mediaModified(row),
+                'uri': row.uri,
+                if (row.mimeType != null) 'mimeType': row.mimeType,
+              })
+          .toList();
+    }
     if (location.root == null) {
       throw MioApiException(
         'UNSUPPORTED',
@@ -1246,7 +1304,7 @@ class MioApi with WidgetsBindingObserver {
       );
     }
     return _listDirectory(
-      _locations.pathFor(location.name, _optionalString(params, 'path') ?? ''),
+      _locations.pathFor(location.name, subpath),
       location.root!,
       location.name,
     );
@@ -1254,22 +1312,48 @@ class MioApi with WidgetsBindingObserver {
 
   Future<Object?> _filesReadText(Map<String, dynamic> params) async {
     final location = _requireLocation(params);
-    return await _readTextAt(
-      _locations.pathFor(location.name, _requiredString(params, 'path')),
-    );
+    final path = _requiredString(params, 'path');
+    if (location.kind == 'collection') {
+      final temp = await _requireMediaStore(location).export(location.name, path);
+      try {
+        return await _readTextAt(temp);
+      } finally {
+        await _deleteQuietly(temp);
+      }
+    }
+    return await _readTextAt(_locations.pathFor(location.name, path));
   }
 
   Future<Object?> _filesWriteText(Map<String, dynamic> params) async {
     final location = _requireLocation(params);
-    await _writeTextAt(
-      _locations.pathFor(location.name, _requiredString(params, 'path')),
-      _requiredString(params, 'text', allowEmpty: true),
-    );
+    final path = _requiredString(params, 'path');
+    final text = _requiredString(params, 'text', allowEmpty: true);
+    if (location.kind == 'collection') {
+      final temp = _tempPath('text');
+      await Directory(p.dirname(temp)).create(recursive: true);
+      await _writeTextAt(temp, text);
+      try {
+        await _requireMediaStore(location).insert(
+          location.name,
+          path,
+          temp,
+          mimeType: 'text/plain',
+        );
+      } finally {
+        await _deleteQuietly(temp);
+      }
+      return null;
+    }
+    await _writeTextAt(_locations.pathFor(location.name, path), text);
     return null;
   }
 
   Future<Object?> _filesRemove(Map<String, dynamic> params) async {
     final location = _requireLocation(params);
+    final path = _requiredString(params, 'path');
+    if (location.kind == 'collection') {
+      return await _requireMediaStore(location).remove(location.name, path);
+    }
     if (location.root == null) {
       throw MioApiException(
         'UNSUPPORTED',
@@ -1277,7 +1361,7 @@ class MioApi with WidgetsBindingObserver {
       );
     }
     return await _removeAt(
-      _locations.pathFor(location.name, _requiredString(params, 'path')),
+      _locations.pathFor(location.name, path),
       root: location.root!,
       recursive: params['recursive'] == true,
     );
@@ -1285,12 +1369,20 @@ class MioApi with WidgetsBindingObserver {
 
   Future<Object?> _filesStat(Map<String, dynamic> params) async {
     final location = _requireLocation(params);
-    return await _statAt(
-      _locations.pathFor(location.name, _requiredString(params, 'path')),
-    );
+    final path = _requiredString(params, 'path');
+    if (location.kind == 'collection') {
+      final row = await _requireMediaStore(location).stat(location.name, path);
+      if (row == null) return null;
+      return <String, Object?>{
+        'type': 'file',
+        'size': row.size,
+        'modified': _mediaModified(row),
+      };
+    }
+    return await _statAt(_locations.pathFor(location.name, path));
   }
 
-  Object? _filesUrl(Map<String, dynamic> params) {
+  Future<Object?> _filesUrl(Map<String, dynamic> params) async {
     final factory = _blobUrlFactory;
     if (factory == null) {
       throw MioApiException(
@@ -1299,13 +1391,56 @@ class MioApi with WidgetsBindingObserver {
       );
     }
     final location = _requireLocation(params);
-    final absolute =
-        _locations.pathFor(location.name, _requiredString(params, 'path'));
+    final path = _requiredString(params, 'path');
+    if (location.kind == 'collection') {
+      final temp = await _requireMediaStore(location).export(location.name, path);
+      return <String, Object?>{'url': factory(temp)};
+    }
+    final absolute = _locations.pathFor(location.name, path);
     return <String, Object?>{'url': factory(absolute)};
   }
 
   Object? _filesAttach(Map<String, dynamic> params) {
     return _locations.attach(_requiredString(params, 'path')).toJson();
+  }
+
+  /// Resolves a blob path for a location.
+  ///
+  /// Directory locations resolve to the real file. Collections have no path, so
+  /// a read exports the row into a temporary file and a write stages the upload
+  /// there; [commitBlobWrite] moves the staged file into the collection.
+  Future<String> blobPath(
+    String location,
+    String path, {
+    required bool forWrite,
+  }) async {
+    final entry = _locations.byName(location);
+    if (entry == null) {
+      throw MioApiException('NOT_FOUND', 'Unknown location: $location');
+    }
+    if (entry.kind != 'collection') {
+      return _locations.pathFor(location, path);
+    }
+    final store = _requireMediaStore(entry);
+    if (!forWrite) return await store.export(location, path);
+    final temp = _tempPath('upload');
+    await Directory(p.dirname(temp)).create(recursive: true);
+    _pendingUploads[temp] = <String>[location, path];
+    return temp;
+  }
+
+  /// Moves a staged upload into its collection, then drops the temporary file.
+  Future<void> commitBlobWrite(String tempPath) async {
+    final pending = _pendingUploads.remove(tempPath);
+    if (pending == null) return;
+    final entry = _locations.byName(pending[0]);
+    try {
+      if (entry != null && entry.kind == 'collection') {
+        await _requireMediaStore(entry).insert(pending[0], pending[1], tempPath);
+      }
+    } finally {
+      await _deleteQuietly(tempPath);
+    }
   }
 
   /// Common user directories; `null` means the platform has no such folder.

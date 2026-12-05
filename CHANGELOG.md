@@ -9,7 +9,10 @@
   `sandbox` / `downloads` / `pictures` / `documents` 在 Windows 上是已知文件夹（OneDrive
   重定向也能解析），在 Android 上沙箱之外走 MediaStore；`files.attach(path)` 仅桌面可用，
   把任意绝对目录注册成位置，Android 上抛 `UNSUPPORTED`——平台差异是显式的。位置内路径不能
-  `..` 出去，未知位置报 `NOT_FOUND`；`fs.location(name)` 返回绑定的 `FileLocation`；
+  `..` 出去，未知位置报 `NOT_FOUND`；`fs.location(name)` 返回绑定的 `FileLocation`。
+  Android 的 `downloads` / `pictures` 走 MediaStore（API 29+），落在
+  `<Pictures|Download>/<应用名>/` 下、不需要任何存储权限；集合的二进制读写经过一个临时文件
+  中转（平台通道不能流式传输），保留 Range 与原子写语义；
 - **视口契约改为四段式（破坏性）**：`platform.viewport()` / `app.viewport` 从
   `{ width, height, insets, ime, scale }` 改成 `{ layout, visual, insets, ime, scale }`。
   `layout` 是窗口（键盘弹出时不变），`visual` 是实际可见区域（高度扣掉键盘，对应浏览器的

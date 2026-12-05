@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mio_shell/src/api.dart';
 import 'package:mio_shell/src/app_manifest.dart';
 import 'package:mio_shell/src/known_folders.dart';
+import 'package:mio_shell/src/media_store.dart';
 import 'package:mio_shell/src/window_actions.dart';
 
 class FakeKnownFolders implements KnownFolders {
@@ -22,13 +23,14 @@ void main() {
   late Directory downloads;
   late MioApi api;
 
-  MioApi build({String platform = 'windows'}) {
+  MioApi build({String platform = 'windows', MediaStoreClient? mediaStore}) {
     api = MioApi(
       manifest: AppManifest.fallback,
       dataDir: dataDir,
       platformName: platform,
       windowActions: const UnsupportedWindowActions(),
       knownFolders: FakeKnownFolders(<String, String>{'downloads': downloads.path}),
+      mediaStore: mediaStore,
     )..bindBlobUrlFactory((path) => Uri.parse('http://127.0.0.1:1/blob?ticket=$path').toString());
     return api;
   }
@@ -176,8 +178,11 @@ void main() {
     expect(File('${downloads.path}${Platform.pathSeparator}attached.txt').existsSync(), isTrue);
   });
 
-  test('Android has only the sandbox and refuses attach', () async {
-    final files = build(platform: 'android');
+  test('Android without a media store has only the sandbox and refuses attach', () async {
+    final files = build(
+      platform: 'android',
+      mediaStore: InMemoryMediaStore(supported: false),
+    );
     final locations = (await files.call('files.locations', <String, dynamic>{}) as List)
         .cast<Map<String, Object?>>();
     expect(locations.map((entry) => entry['name']), <String>['sandbox']);

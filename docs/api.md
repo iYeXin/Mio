@@ -389,8 +389,11 @@ await downloads.save("big.bin", blob);             // 二进制走 blob 端点
 - 位置内的路径不能是绝对路径、不能用 `..` 走出去（`FS_FORBIDDEN`）；
 - 未知位置报 `NOT_FOUND`，不会悄悄退回沙箱；
 - 平台没有的位置不会出现在 `files.locations()` 里，`fs.location()` 以 `NOT_FOUND` 拒绝；
-- 集合（Android 的相册/下载）由 MediaStore 写入，同名文件是新文件；这一层在
-  Android 侧的实现中补齐，位置先出现、条目按名字寻址。
+- 集合（Android 的相册/下载）由 MediaStore 写入，落在 `<Pictures|Download>/<应用名>/` 下，
+  同名文件是新文件（Android 允许），需要覆盖时先 iles.remove；
+- 集合需要 Android 10（API 29）及以上；更早的系统上位置仍会列出，调用返回 `UNSUPPORTED`；
+- 集合的二进制读写经过一个临时文件中转（平台通道不能流式传输），多一次拷贝，换来
+  Range、原子性与取消语义和普通文件一致。
 
 ## dialog
 

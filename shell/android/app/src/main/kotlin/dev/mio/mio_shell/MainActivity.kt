@@ -277,6 +277,11 @@ class MainActivity : FlutterActivity() {
                 // --------------------------------------------------------- media
                 "media.saveImage" -> saveImageToGallery(call, result)
 
+                // -------------------------------------------------------- files
+                "files.mediaStore.list", "files.mediaStore.export",
+                "files.mediaStore.insert", "files.mediaStore.stat",
+                "files.mediaStore.remove" -> handleMediaStore(call, result)
+
                 else -> result.notImplemented()
             }
         }
@@ -582,6 +587,56 @@ class MainActivity : FlutterActivity() {
      * API 33 split the old storage permission into per-type ones; asking for
      * images when the caller wanted video reported the wrong answer.
      */
+    // ------------------------------------------------------------------ files
+
+    /**
+     * MediaStore work runs off the main thread: inserting a file copies its
+     * bytes into the collection and can take a while for large documents.
+     */
+    private fun handleMediaStore(call: MethodCall, result: MethodChannel.Result) {
+        val collection = call.argument<String>("collection")
+        if (collection == null) {
+            result.error("BAD_REQUEST", "collection is required", null)
+            return
+        }
+        executor.execute {
+            try {
+                val facade = MediaStoreFacade(applicationContext)
+                val value: Any? = when (call.method) {
+                    "files.mediaStore.list" -> facade.list(
+                        collection,
+                        call.argument<String>("subpath"),
+                    )
+                    "files.mediaStore.export" -> facade.export(
+                        collection,
+                        call.argument<String>("name") ?: "",
+                        call.argument<String>("cacheDir") ?: cacheDir.absolutePath,
+                    )
+                    "files.mediaStore.insert" -> facade.insert(
+                        collection,
+                        call.argument<String>("name") ?: "",
+                        call.argument<String>("sourcePath") ?: "",
+                        call.argument<String>("mimeType"),
+                    )
+                    "files.mediaStore.stat" -> facade.stat(
+                        collection,
+                        call.argument<String>("name") ?: "",
+                    )
+                    else -> facade.remove(
+                        collection,
+                        call.argument<String>("name") ?: "",
+                    )
+                }
+                runOnUiThread { result.success(value) }
+            } catch (error: MediaStoreException) {
+                runOnUiThread { result.error(error.code, error.message, null) }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    result.error("FS_ERROR", error.message ?: "MediaStore failed", null)
+                }
+            }
+        }
+    }
     private fun storageStatus(type: String): Map<String, Any?> {
         val permissions = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
