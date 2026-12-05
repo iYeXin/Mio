@@ -12,6 +12,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_manifest.dart';
+import 'file_locations.dart';
+import 'known_folders.dart';
 import 'asar.dart';
 import 'atomic_file.dart';
 import 'errors.dart';
@@ -50,11 +52,17 @@ class MioApi with WidgetsBindingObserver {
     required this.dataDir,
     required this.platformName,
     required this.windowActions,
+    KnownFolders? knownFolders,
     this.asar,
   })  : _fsRoot = Directory(p.join(dataDir.path, 'app')),
         platformActions = createPlatformActions(platformName) {
     WidgetsBinding.instance.addObserver(this);
     _fsRoot.createSync(recursive: true);
+    _locations = MioLocations(
+      sandboxRoot: _fsRoot.path,
+      platformName: platformName,
+      folders: knownFolders,
+    );
     _processManager = MioProcessManager(
       // Sidecars may only live next to the installed executable or inside the
       // app data directory; nothing else is startable from the page.
@@ -98,6 +106,7 @@ class MioApi with WidgetsBindingObserver {
   final PlatformActions platformActions;
   final AsarArchive? asar;
   final Directory _fsRoot;
+  late final MioLocations _locations;
 
   /// Devtools are available when configured explicitly, otherwise in dev only.
   bool get devTools => manifest.devTools ?? (asar == null);
@@ -511,6 +520,23 @@ class MioApi with WidgetsBindingObserver {
         }
         final blobPath = _resolvePath(_requiredString(params, 'path'));
         return <String, Object?>{'url': factory(blobPath)};
+
+      case 'files.locations':
+        return _filesLocations();
+      case 'files.list':
+        return await _filesList(params);
+      case 'files.readText':
+        return await _filesReadText(params);
+      case 'files.writeText':
+        return await _filesWriteText(params);
+      case 'files.remove':
+        return await _filesRemove(params);
+      case 'files.stat':
+        return await _filesStat(params);
+      case 'files.url':
+        return _filesUrl(params);
+      case 'files.attach':
+        return _filesAttach(params);
       case 'clipboard.readText':
         return (await Clipboard.getData(Clipboard.kTextPlain))?.text;
       case 'clipboard.writeText':
@@ -867,7 +893,10 @@ class MioApi with WidgetsBindingObserver {
   String resolveDataPath(String value) => _resolvePath(value);
 
   Future<Object?> _readText(Map<String, dynamic> params) async {
-    final path = _resolvePath(_requiredString(params, 'path'));
+    return await _readTextAt(_resolvePath(_requiredString(params, 'path')));
+  }
+
+  Future<String> _readTextAt(String path) async {
     try {
       return await File(path).readAsString();
     } on PathNotFoundException catch (error) {
@@ -879,11 +908,16 @@ class MioApi with WidgetsBindingObserver {
   }
 
   Future<Object?> _writeText(Map<String, dynamic> params) async {
-    final path = _resolvePath(_requiredString(params, 'path'));
-    final text = _requiredString(params, 'text', allowEmpty: true);
+    await _writeTextAt(
+      _resolvePath(_requiredString(params, 'path')),
+      _requiredString(params, 'text', allowEmpty: true),
+    );
+    return null;
+  }
+
+  Future<void> _writeTextAt(String path, String text) async {
     try {
       await atomicWriteBytes(File(path), utf8.encode(text));
-      return null;
     } on FileSystemException catch (error) {
       throw MioApiException('FS_ERROR', error.message, {'path': error.path});
     }
@@ -1075,17 +1109,32 @@ class MioApi with WidgetsBindingObserver {
 
 
   Future<Object?> _list(Map<String, dynamic> params) async {
-    final path = _resolvePath(_optionalString(params, 'path') ?? '.');
-    final dir = Directory(path);
+    return _listDirectory(
+      _resolvePath(_optionalString(params, 'path') ?? '.'),
+      _fsRoot.path,
+      'sandbox',
+    );
+  }
+
+  Future<List<Map<String, Object?>>> _listDirectory(
+    String absolute,
+    String root,
+    String location,
+  ) async {
+    final dir = Directory(absolute);
     if (!await dir.exists()) {
-      throw MioApiException('FS_NOT_FOUND', 'Directory not found', {'path': path});
+      throw MioApiException('FS_NOT_FOUND', 'Directory not found', {
+        'path': absolute,
+        'location': location,
+      });
     }
     final entries = <Map<String, Object?>>[];
     await for (final entity in dir.list(followLinks: false)) {
       final stat = await entity.stat();
       entries.add({
         'name': p.basename(entity.path),
-        'path': p.relative(entity.path, from: _fsRoot.path).replaceAll('\\', '/'),
+        'path': p.relative(entity.path, from: root).replaceAll('\\', '/'),
+        'location': location,
         'type': _entityTypeName(stat.type),
         'size': stat.size,
         'modified': stat.modified.toUtc().toIso8601String(),
@@ -1096,7 +1145,10 @@ class MioApi with WidgetsBindingObserver {
   }
 
   Future<Object?> _stat(Map<String, dynamic> params) async {
-    final path = _resolvePath(_requiredString(params, 'path'));
+    return await _statAt(_resolvePath(_requiredString(params, 'path')));
+  }
+
+  Future<Map<String, Object?>?> _statAt(String path) async {
     final type = await FileSystemEntity.type(path, followLinks: false);
     if (type == FileSystemEntityType.notFound) return null;
     final stat = await FileStat.stat(path);
@@ -1118,14 +1170,27 @@ class MioApi with WidgetsBindingObserver {
   }
 
   Future<Object?> _remove(Map<String, dynamic> params) async {
-    final path = _resolvePath(_requiredString(params, 'path'));
-    if (path == _fsRoot.path) {
-      throw MioApiException('FS_FORBIDDEN', 'Cannot remove the app data root');
+    return await _removeAt(
+      _resolvePath(_requiredString(params, 'path')),
+      root: _fsRoot.path,
+      recursive: params['recursive'] == true,
+    );
+  }
+
+  Future<bool> _removeAt(
+    String path, {
+    required String root,
+    required bool recursive,
+  }) async {
+    if (p.normalize(path).toLowerCase() == p.normalize(root).toLowerCase()) {
+      throw MioApiException('FS_FORBIDDEN', 'Cannot remove the location root', {
+        'path': path,
+      });
     }
     final type = await FileSystemEntity.type(path, followLinks: false);
     if (type == FileSystemEntityType.notFound) return false;
     if (type == FileSystemEntityType.directory) {
-      await Directory(path).delete(recursive: params['recursive'] == true);
+      await Directory(path).delete(recursive: recursive);
     } else {
       await File(path).delete();
     }
@@ -1149,6 +1214,98 @@ class MioApi with WidgetsBindingObserver {
     final path = _resolvePath(_requiredString(params, 'path'));
     return await FileSystemEntity.type(path, followLinks: false) !=
         FileSystemEntityType.notFound;
+  }
+
+  // ---------------------------------------------------------------- locations
+
+  /// Every place this app can read or write, sandbox first.
+  List<Map<String, Object?>> _filesLocations() =>
+      _locations.all.map((location) => location.toJson()).toList();
+
+  MioLocation _requireLocation(Map<String, dynamic> params) {
+    final name = _optionalString(params, 'location') ?? 'sandbox';
+    final location = _locations.byName(name);
+    if (location == null) {
+      throw MioApiException('NOT_FOUND', 'Unknown location: $name', {
+        'location': name,
+      });
+    }
+    return location;
+  }
+
+  /// Resolves a path inside a location; the HTTP blob endpoint uses it too.
+  String resolveLocationPath(String location, String path) =>
+      _locations.pathFor(location, path);
+
+  Future<Object?> _filesList(Map<String, dynamic> params) async {
+    final location = _requireLocation(params);
+    if (location.root == null) {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'Listing the ${location.name} collection is not available yet',
+      );
+    }
+    return _listDirectory(
+      _locations.pathFor(location.name, _optionalString(params, 'path') ?? ''),
+      location.root!,
+      location.name,
+    );
+  }
+
+  Future<Object?> _filesReadText(Map<String, dynamic> params) async {
+    final location = _requireLocation(params);
+    return await _readTextAt(
+      _locations.pathFor(location.name, _requiredString(params, 'path')),
+    );
+  }
+
+  Future<Object?> _filesWriteText(Map<String, dynamic> params) async {
+    final location = _requireLocation(params);
+    await _writeTextAt(
+      _locations.pathFor(location.name, _requiredString(params, 'path')),
+      _requiredString(params, 'text', allowEmpty: true),
+    );
+    return null;
+  }
+
+  Future<Object?> _filesRemove(Map<String, dynamic> params) async {
+    final location = _requireLocation(params);
+    if (location.root == null) {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'Removing from the ${location.name} collection is not available yet',
+      );
+    }
+    return await _removeAt(
+      _locations.pathFor(location.name, _requiredString(params, 'path')),
+      root: location.root!,
+      recursive: params['recursive'] == true,
+    );
+  }
+
+  Future<Object?> _filesStat(Map<String, dynamic> params) async {
+    final location = _requireLocation(params);
+    return await _statAt(
+      _locations.pathFor(location.name, _requiredString(params, 'path')),
+    );
+  }
+
+  Object? _filesUrl(Map<String, dynamic> params) {
+    final factory = _blobUrlFactory;
+    if (factory == null) {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'blob URLs are not available until the local server is bound',
+      );
+    }
+    final location = _requireLocation(params);
+    final absolute =
+        _locations.pathFor(location.name, _requiredString(params, 'path'));
+    return <String, Object?>{'url': factory(absolute)};
+  }
+
+  Object? _filesAttach(Map<String, dynamic> params) {
+    return _locations.attach(_requiredString(params, 'path')).toJson();
   }
 
   /// Common user directories; `null` means the platform has no such folder.

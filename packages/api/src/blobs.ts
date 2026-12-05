@@ -13,10 +13,12 @@
 
 /** What the client needs from the bridge: an absolute URL per sandbox path. */
 export interface BlobUrlSource {
-  url(path: string): string;
+  url(path: string, location?: string): string;
 }
 
 export interface OpenOptions {
+  /** Location name from files.locations(); defaults to the sandbox. */
+  location?: string;
   /** `Range: bytes=0-99`; the shell answers with `206` and `Content-Range`. */
   range?: string;
   headers?: Record<string, string>;
@@ -25,6 +27,8 @@ export interface OpenOptions {
 }
 
 export interface SaveOptions {
+  /** Location name from files.locations(); defaults to the sandbox. */
+  location?: string;
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
@@ -114,8 +118,8 @@ export class BlobClient {
   constructor(private readonly source: () => Promise<BlobUrlSource>) {}
 
   /** Resolves a sandbox path to the shell's absolute blob URL. */
-  private async endpoint(path: string): Promise<string> {
-    return (await this.source()).url(path);
+  private async endpoint(path: string, location?: string): Promise<string> {
+    return (await this.source()).url(path, location);
   }
 
   /**
@@ -127,7 +131,7 @@ export class BlobClient {
    * (unlike `fetch`, which resolves with `!ok`).
    */
   async open(path: string, options: OpenOptions = {}): Promise<Response> {
-    const url = await this.endpoint(path);
+    const url = await this.endpoint(path, options.location);
     const headers: Record<string, string> = { ...options.headers };
     if (options.range) headers["Range"] = `bytes=${options.range}`;
 
@@ -189,7 +193,7 @@ export class BlobClient {
    * place, so a dropped connection cannot leave a truncated file behind.
    */
   async save(path: string, body: SaveBody, options: SaveOptions = {}): Promise<void> {
-    const url = await this.endpoint(path);
+    const url = await this.endpoint(path, options.location);
     // `BodyInit` narrows views to `ArrayBufferView<ArrayBuffer>`; the public
     // type stays permissive so callers can pass any view they already hold.
     const payload = body as BodyInit;

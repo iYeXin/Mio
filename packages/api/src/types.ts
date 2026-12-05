@@ -45,12 +45,16 @@ export interface MioBridge {
   on(name: string, handler: (data: unknown) => void): () => void;
   off(name: string, handler: (data: unknown) => void): void;
   once(name: string, handler: (data: unknown) => void): () => void;
-  /** Absolute URL of the blob endpoint for a file, usable with fetch(). */
-  blobUrl(path: string): string;
+  /**
+   * Absolute URL of the blob endpoint for a file, usable with fetch().
+   *
+   * `location` comes from `files.locations()` and defaults to the sandbox.
+   */
+  blobUrl(path: string, location?: string): string;
   /** Read a file over HTTP (streaming, no base64 overhead). */
-  readBlob(path: string): Promise<Uint8Array>;
+  readBlob(path: string, location?: string): Promise<Uint8Array>;
   /** Write a file over HTTP. */
-  writeBlob(path: string, data: ArrayBuffer | ArrayBufferView): Promise<void>;
+  writeBlob(path: string, data: ArrayBuffer | ArrayBufferView, location?: string): Promise<void>;
 }
 
 declare global {

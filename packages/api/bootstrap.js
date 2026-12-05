@@ -279,15 +279,18 @@
     return request(method, params, 30000);
   }
 
-  function blobUrl(path) {
-    return (
+  function blobUrl(path, location) {
+    var url =
       "http://127.0.0.1:" +
       boot.port +
       "/__mio__/blob?token=" +
       encodeURIComponent(token) +
       "&path=" +
-      encodeURIComponent(path)
-    );
+      encodeURIComponent(path);
+    if (location && location !== "sandbox") {
+      url += "&location=" + encodeURIComponent(location);
+    }
+    return url;
   }
 
   function errorFromResponse(response, detail) {
@@ -296,10 +299,10 @@
     });
   }
 
-  async function readBlob(path) {
+  async function readBlob(path, location) {
     var response;
     try {
-      response = await fetch(blobUrl(path));
+      response = await fetch(blobUrl(path, location));
     } catch (error) {
       throw MioError("MIO_DISCONNECTED", "Blob request failed: " + path);
     }
@@ -315,7 +318,7 @@
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  async function writeBlob(path, data) {
+  async function writeBlob(path, data, location) {
     var isBytes =
       data instanceof ArrayBuffer ||
       (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(data));
@@ -327,7 +330,7 @@
     }
     var response;
     try {
-      response = await fetch(blobUrl(path), {
+      response = await fetch(blobUrl(path, location), {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream" },
         body: data

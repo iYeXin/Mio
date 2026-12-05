@@ -231,10 +231,31 @@ export interface AppLogResult {
 export interface FileEntry {
   name: string;
   path: string;
+  /** Which location the entry belongs to; `sandbox` for `fs.list`. */
+  location: string;
   type: string;
   size: number;
   modified: string;
 }
+
+/**
+ * A place files live, named instead of addressed by raw path.
+ *
+ * `directory` is a real folder (the sandbox, a Windows known folder, an
+ * attached path). `collection` is a platform media collection with no single
+ * folder (Android's MediaStore); it has `uri` instead of `path`.
+ */
+export interface LocationInfo {
+  name: string;
+  kind: "directory" | "collection";
+  readable: boolean;
+  writable: boolean;
+  path?: string;
+  uri?: string;
+}
+
+/** The locations Mio knows about. Attached paths get `attached-<n>`. */
+export type LocationName = "sandbox" | "downloads" | "pictures" | "documents" | (string & {});
 
 export interface FileStat {
   type: string;
@@ -776,7 +797,7 @@ export const platform = {
  */
 const blobs = new BlobClient(async () => {
   const bridge = await getMio();
-  return { url: (path: string) => bridge.blobUrl(path) };
+  return { url: (path: string, location?: string) => bridge.blobUrl(path, location) };
 });
 
 /**
@@ -848,6 +869,90 @@ export const fs = {
   /** Copies a file or directory; files stream through a temporary sibling. */
   copy: (from: string, to: string): Promise<void> => invoke("fs.copy", { from, to }),
   exists: (path: string): Promise<boolean> => invoke("fs.exists", { path }),
+
+  /**
+   * A named place outside the sandbox.
+   *
+   * `sandbox` is the same as `fs` itself; `downloads`, `pictures` and
+   * `documents` are the platform's folders or collections (some platforms do
+   * not have them), and `attached-<n>` is a path added with `files.attach()`.
+   */
+  location: (name: LocationName): Promise<FileLocation> => files.at(name),
+};
+
+/** One location, bound to its name. */
+export interface FileLocation {
+  readonly info: LocationInfo;
+  list(path?: string): Promise<FileEntry[]>;
+  readText(path: string): Promise<string>;
+  writeText(path: string, text: string): Promise<void>;
+  stat(path: string): Promise<FileStat | null>;
+  remove(path: string, options?: { recursive?: boolean }): Promise<boolean>;
+  /** Ticket URL bound to this file; safe to leave in the DOM. */
+  url(path: string): Promise<string>;
+  /** Binary read through the blob endpoint. */
+  open(path: string, options?: OpenOptions): Promise<Response>;
+  /** Binary write through the blob endpoint. */
+  save(path: string, data: SaveBody, options?: SaveOptions): Promise<void>;
+}
+
+function located(name: LocationName, info: LocationInfo): FileLocation {
+  return {
+    info,
+    list: (path = "") => files.list(name, path),
+    readText: (path) => files.readText(name, path),
+    writeText: (path, text) => files.writeText(name, path, text),
+    stat: (path) => files.stat(name, path),
+    remove: (path, options) => files.remove(name, path, options),
+    url: (path) => files.url(name, path),
+    open: async (path, options = {}) => blobs.open(path, { ...options, location: name }),
+    save: (path, data, options = {}) => blobs.save(path, data, { ...options, location: name }),
+  };
+}
+
+/**
+ * Files outside the sandbox, addressed by location.
+ *
+ * Mio does not pretend one path model fits every platform: on Windows the known
+ * folders are real directories and `attach()` opens any path; on Android the
+ * media collections are written through MediaStore, which needs no permission
+ * on API 29+, and `attach()` is `UNSUPPORTED`.
+ */
+export const files = {
+  /** Every location this app can use, sandbox first. */
+  locations: (): Promise<LocationInfo[]> => invoke("files.locations"),
+  /** One location by name, or `undefined` when the platform has none. */
+  info: async (name: LocationName): Promise<LocationInfo | undefined> =>
+    (await files.locations()).find((entry) => entry.name === name),
+  /** Same as `fs.location()`, for code that already has the name. */
+  at: async (name: LocationName): Promise<FileLocation> => {
+    const info = await files.info(name);
+    if (!info) {
+      throw Object.assign(new Error(`Unknown location: ${name}`), {
+        name: "MioError",
+        code: "NOT_FOUND",
+        data: { location: name },
+      });
+    }
+    return located(name, info);
+  },
+  list: (location: LocationName, path = ""): Promise<FileEntry[]> =>
+    invoke("files.list", { location, path }),
+  readText: (location: LocationName, path: string): Promise<string> =>
+    invoke("files.readText", { location, path }),
+  writeText: (location: LocationName, path: string, text: string): Promise<void> =>
+    invoke("files.writeText", { location, path, text }),
+  stat: (location: LocationName, path: string): Promise<FileStat | null> =>
+    invoke("files.stat", { location, path }),
+  remove: (location: LocationName, path: string, options?: { recursive?: boolean }): Promise<boolean> =>
+    invoke("files.remove", { location, path, recursive: options?.recursive === true }),
+  /** Ticket URL for a location file; safe to put in the DOM. */
+  url: async (location: LocationName, path: string): Promise<string> => {
+    const result = await invoke<{ url: string }>("files.url", { location, path });
+    return result.url;
+  },
+  /** Desktop only: adds an absolute directory as a location. */
+  attach: (path: string): Promise<LocationInfo> => invoke("files.attach", { path }),
 };
 
 export interface HttpRequestOptions {

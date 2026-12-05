@@ -5,6 +5,11 @@
 
 ## 未发布
 
+- **新增 `files` 命名空间（2.0）**：用"位置（location）"表达沙箱之外的文件，而不是裸路径。
+  `sandbox` / `downloads` / `pictures` / `documents` 在 Windows 上是已知文件夹（OneDrive
+  重定向也能解析），在 Android 上沙箱之外走 MediaStore；`files.attach(path)` 仅桌面可用，
+  把任意绝对目录注册成位置，Android 上抛 `UNSUPPORTED`——平台差异是显式的。位置内路径不能
+  `..` 出去，未知位置报 `NOT_FOUND`；`fs.location(name)` 返回绑定的 `FileLocation`；
 - **视口契约改为四段式（破坏性）**：`platform.viewport()` / `app.viewport` 从
   `{ width, height, insets, ime, scale }` 改成 `{ layout, visual, insets, ime, scale }`。
   `layout` 是窗口（键盘弹出时不变），`visual` 是实际可见区域（高度扣掉键盘，对应浏览器的

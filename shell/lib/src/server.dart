@@ -334,7 +334,8 @@ class MioServer {
       }
 
       try {
-        resolved = api.resolveDataPath(requested);
+        final location = request.uri.queryParameters['location'] ?? 'sandbox';
+        resolved = api.resolveLocationPath(location, requested);
       } on MioApiException catch (error) {
         request.response.statusCode = HttpStatus.forbidden;
         request.response.write(error.message);

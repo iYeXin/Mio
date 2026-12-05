@@ -346,6 +346,52 @@ GET|HEAD /__mio__/blob?ticket=<ticket>             读取，URL 自带凭证
 `@iyexin/mio-api` 已封装为 `fs.open` / `stream` / `blob` / `bytes` / `save` / `url`；
 底层也可直接用 `window.Mio.readBlob` / `writeBlob` / `blobUrl`（后者带 token，仅适合程序内使用）。
 
+## files
+
+沙箱之外的位置。平台的文件模型不一样，Mio 不假装一样：
+
+| 位置 | Windows | Android |
+|---|---|---|
+| `sandbox` | 应用数据目录（与 `fs.*` 等价） | 应用私有目录 |
+| `downloads` | 用户的"下载"（已知文件夹） | `MediaStore.Downloads`，29+ 不需要权限 |
+| `pictures` | 用户的"图片" | `MediaStore.Images` |
+| `documents` | 用户的"文档" | SAF 授权目录（尚未实现，位置不存在） |
+| `attached-<n>` | `files.attach()` 注册的目录 | 不支持，`attach()` 抛 `UNSUPPORTED` |
+
+`kind` 有两种：`directory` 是真目录（有 `path`），`collection` 是媒体集合（有 `uri`，
+条目没有路径）。Windows 用已知文件夹 API 解析，OneDrive 把"文档"重定向到别处也不会错。
+
+```ts
+const downloads = await fs.location("downloads");
+await downloads.writeText("reports/q1.txt", "…");
+const entries = await downloads.list("reports");   // path 相对位置根
+const url = await downloads.url("reports/q1.txt"); // 可直接给 <a download>
+await downloads.save("big.bin", blob);             // 二进制走 blob 端点
+```
+
+直接用扁平方法也可以：
+
+| 方法 | 说明 |
+|---|---|
+| `files.locations()` | 所有可用位置 `LocationInfo[]` |
+| `files.list(location, path?)` | 列目录，`path` 相对位置根 |
+| `files.readText(location, path)` | 读文本 |
+| `files.writeText(location, path, text)` | 写文本，原子写 |
+| `files.stat(location, path)` | `FileStat \| null` |
+| `files.remove(location, path, options?)` | 删除，返回文件是否曾经存在 |
+| `files.url(location, path)` | 短时 ticket URL |
+| `files.open(location, path, options?)` | 二进制读，返回标准 `Response` |
+| `files.save(location, path, data)` | 二进制写，原子写 |
+| `files.attach(path)` | 仅桌面：注册绝对目录，返回 `LocationInfo` |
+
+规则：
+
+- 位置内的路径不能是绝对路径、不能用 `..` 走出去（`FS_FORBIDDEN`）；
+- 未知位置报 `NOT_FOUND`，不会悄悄退回沙箱；
+- 平台没有的位置不会出现在 `files.locations()` 里，`fs.location()` 以 `NOT_FOUND` 拒绝；
+- 集合（Android 的相册/下载）由 MediaStore 写入，同名文件是新文件；这一层在
+  Android 侧的实现中补齐，位置先出现、条目按名字寻址。
+
 ## dialog
 
 系统文件选择器。
