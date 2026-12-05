@@ -220,35 +220,56 @@ class MioApi with WidgetsBindingObserver {
     final previous = _lastViewport;
     if (previous == null) return false;
     bool same(num a, num b) => (a - b).abs() < 0.1;
-    if (!same(previous['width'] as num, next['width'] as num)) return false;
-    if (!same(previous['height'] as num, next['height'] as num)) return false;
+    bool sameSize(Map<String, Object?> a, Map<String, Object?> b) =>
+        same(a['width'] as num, b['width'] as num) &&
+        same(a['height'] as num, b['height'] as num);
+    if (!sameSize(
+      previous['layout'] as Map<String, Object?>,
+      next['layout'] as Map<String, Object?>,
+    )) {
+      return false;
+    }
+    if (!sameSize(
+      previous['visual'] as Map<String, Object?>,
+      next['visual'] as Map<String, Object?>,
+    )) {
+      return false;
+    }
     final previousInsets = previous['insets'] as Map<String, double>;
     final nextInsets = next['insets'] as Map<String, double>;
     for (final entry in nextInsets.entries) {
-      if (!same(previousInsets[entry.key]!, entry.value)) return false;
+      if (!same(previousInsets[entry.key] ?? 0, entry.value)) return false;
     }
     final previousIme = previous['ime'] as Map<String, Object?>;
     final nextIme = next['ime'] as Map<String, Object?>;
-    if (previousIme['visible'] != nextIme['visible']) return false;
     return same(previousIme['height'] as num, nextIme['height'] as num);
   }
 
   /// Viewport snapshot in logical pixels.
   ///
-  /// This is the whole contract for layout: the page gets the safe areas, the
-  /// IME height and the visible size in one object, so it never has to combine
-  /// `insets` and a separate keyboard channel itself. `height` already excludes
-  /// the IME, matching a browser's `visualViewport`.
+  /// The four parts stay separate so the page decides what to do with them:
+  /// `layout` is the window, `visual` is what is actually visible (its height
+  /// excludes the keyboard), `insets` are the system bars and cutout, and `ime`
+  /// is the keyboard. Nothing is folded into a value that mixes two concepts.
   Map<String, Object?> _viewport() {
     final view = WidgetsBinding.instance.platformDispatcher.views.first;
     final ratio = view.devicePixelRatio == 0 ? 1.0 : view.devicePixelRatio;
     double logical(num value) => (value / ratio * 10).round() / 10;
+    final width = logical(view.physicalSize.width);
+    final height = logical(view.physicalSize.height);
     final ime = logical(view.viewInsets.bottom);
+    // Round the difference of the raw values, not the difference of the rounded
+    // ones: 914.3 - 310.1 carries float noise into a CSS variable.
+    final visibleHeight = logical(view.physicalSize.height - view.viewInsets.bottom);
     return <String, Object?>{
-      'width': logical(view.physicalSize.width),
-      'height': logical(
-        (view.physicalSize.height - view.viewInsets.bottom).clamp(0, double.infinity),
-      ),
+      'layout': <String, Object?>{'width': width, 'height': height},
+      'visual': <String, Object?>{
+        'width': width,
+        'height': visibleHeight < 0 ? 0.0 : visibleHeight,
+        // The window never pans (adjustNothing), so the visible area always
+        // starts at the top; the field mirrors `visualViewport.offsetTop`.
+        'top': 0.0,
+      },
       'insets': _insets(),
       'ime': <String, Object?>{'height': ime, 'visible': ime > 0},
       'scale': ratio,

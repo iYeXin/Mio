@@ -107,16 +107,29 @@ export interface Insets {
 /**
  * Everything a page needs to lay itself out, in logical pixels.
  *
- * One snapshot instead of separate safe-area and keyboard channels: `height`
- * already excludes the IME (like a browser's `visualViewport`), `insets` is the
- * system safe area only, and `ime` is the keyboard. The runtime mirrors the
- * derived numbers into CSS variables (`--mio-inset-*`, `--mio-ime-height`,
- * `--mio-ime-lift`, `--mio-safe-bottom`, `--mio-viewport-*`), so most pages do
- * not need to call this at all.
+ * The parts stay separate — `layout`, `visual`, `insets`, `ime` — instead of one
+ * folded size, so the page decides what the keyboard should do to it. The
+ * runtime mirrors the same numbers into CSS variables (`--mio-layout-*`,
+ * `--mio-visual-*`, `--mio-inset-*`, `--mio-ime-height`), so most pages do not
+ * need to call this at all.
  */
-export interface Viewport {
+export interface ViewportSize {
   width: number;
   height: number;
+}
+
+export interface Viewport {
+  /** The window, in logical pixels. `height` does not change when the keyboard opens. */
+  layout: ViewportSize;
+  /**
+   * What is actually visible.
+   *
+   * `height` excludes the keyboard, like the browser's `visualViewport`. `top`
+   * is that viewport's offset and is always 0 here: the shell never pans the
+   * window (`adjustNothing`), it only reports the keyboard.
+   */
+  visual: ViewportSize & { top: number };
+  /** System bars and display cutout, in logical pixels. The keyboard is not part of this. */
   insets: Insets;
   ime: {
     /** Keyboard height; 0 when it is closed. */
@@ -713,9 +726,11 @@ export const app = {
 export const platform = {
   info: (): Promise<PlatformInfo> => invoke("platform.info"),
   /**
-   * Current viewport: visible size, safe-area insets and IME height in one
-   * object. `app.viewport` pushes the same snapshot whenever it changes, and the
-   * runtime mirrors it into CSS variables; use this for the initial read.
+   * Current viewport, with the four parts kept apart: `layout` (the window),
+   * `visual` (what is visible, keyboard excluded), `insets` (system bars and
+   * cutout) and `ime` (the keyboard). `app.viewport` pushes the same snapshot
+   * whenever it changes and the runtime mirrors it into CSS variables; use this
+   * for the initial read.
    */
   viewport: (): Promise<Viewport> => invoke("platform.viewport"),
   /** `app.viewport`; fires only when the snapshot actually changed. */

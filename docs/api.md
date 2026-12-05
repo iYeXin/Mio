@@ -90,7 +90,7 @@ window.__MIO__; // { platform: "android" | "windows", apiVersion: "1.0.0", theme
 | 方法 | 返回 |
 |---|---|
 | `platform.info()` | `{ os, osVersion, locale, processors, platform, abi }` |
-| `platform.viewport()` | 视口快照 `{ width, height, insets, ime, scale }`，逻辑像素；见「视口与键盘」 |
+| `platform.viewport()` | 视口快照 `{ layout, visual, insets, ime, scale }`，逻辑像素；见「视口与键盘」 |
 | `platform.display()` | 已弃用，用 `platform.viewport()`；`{ scaleFactor, bounds, workArea?, window? }` |
 | `platform.insets()` | 已弃用，用 `viewport().insets`；安全边距 `{ top, right, bottom, left }` |
 | `platform.setSystemBars({ statusBar?, navigationBar?, statusBarColor?, statusBarIcons?, navigationBarColor?, navigationBarIcons? })` | Android 系统栏：显示/隐藏、图标明暗、颜色；返回实际生效的状态 |
@@ -112,60 +112,83 @@ window.__MIO__; // { platform: "android" | "windows", apiVersion: "1.0.0", theme
 
 ## 视口与键盘
 
-应用默认占满整个窗口（Android 进入 edge-to-edge，内容延伸到状态栏、刘海和导航栏下方）。
-窗口**不会**因为输入法弹出而改变大小（`adjustNothing`）——那会让平台视图每帧重排，正是
-键盘卡顿的来源。页面需要的信息由 `platform.viewport()` / `app.viewport` 一次给全：
+Android 16（targetSdk 36）起系统强制 edge-to-edge：窗口就是整块屏幕，页面画到状态栏、刘海
+和导航栏下面，应用无法退出这个模式。窗口**不会**因为输入法弹出而改变大小
+（`adjustNothing`——否则平台视图每帧重排，键盘动画就会卡），所以页面需要自己知道
+"窗口多大、现在能看见多少、被系统盖住多少、键盘多高"。
+
+`platform.viewport()` / `app.viewport` 把四件事**分开**给：
 
 ```js
 {
-  width: 412,           // 可见宽度（CSS px）
-  height: 780,          // 可见高度，已扣掉输入法（相当于浏览器的 visualViewport）
-  insets: { top: 24, right: 0, bottom: 16, left: 0 },  // 安全区，不含输入法
-  ime: { height: 300, visible: true },                 // 输入法高度，关闭时为 0
-  scale: 2.625          // devicePixelRatio
+  layout: { width: 412, height: 892 },          // 窗口；键盘弹出时不变
+  visual: { width: 412, height: 592, top: 0 },  // 可见区域；高度已扣掉键盘
+  insets: { top: 24, right: 0, bottom: 16, left: 0 },  // 系统栏与刘海，不含键盘
+  ime: { height: 300, visible: true },          // 键盘；收起时 height 为 0
+  scale: 2.625                                  // devicePixelRatio
 }
 ```
 
-一个快照就够了：不再需要「安全区 + 键盘」两套通道自己组合，也没有「键盘高度要不要减掉
-导航栏」的歧义。
+- `layout` 用来铺背景：整块屏幕都归页面，背景要画到系统栏下面才不出现色块；
+- `visual` 用来定内容高度、算滚动区域，键盘弹出时它变小；
+- `insets` 只描述系统栏和刘海遮住的量，**不含键盘**；
+- `ime` 只描述键盘，收起时为 0。
 
-桥同时把派生值写成 `<html>` 上的 CSS 变量，随视口变化自动更新（只在真正变化时写）：
+不再有"高度里已经偷偷扣掉键盘"这种隐式行为，也不需要自己把 `insets` 和键盘高度相减。
+`visual.top` 恒为 0：壳不做平移（`adjustNothing`），保留该字段是为了和浏览器的
+`visualViewport.offsetTop` 对齐。
 
-| 变量 | 含义 |
+桥把这些数字镜像成 `<html>` 上的 CSS 变量（只在真正变化时写，一帧最多写一次）：
+
+| 变量 | 来自 |
 |---|---|
-| `--mio-inset-top/right/bottom/left` | 安全区（刘海、状态栏、导航栏），单位 px |
-| `--mio-ime-height` | 输入法高度，关闭时 `0px` |
-| `--mio-ime-lift` | 底部元素需要上移的距离：`max(0, 输入法 - 导航栏)` |
-| `--mio-safe-bottom` | 底部被系统遮住的全部高度：`max(导航栏, 输入法)` |
-| `--mio-viewport-width/height` | 可见尺寸，已扣掉输入法 |
+| `--mio-layout-width` / `--mio-layout-height` | `layout` |
+| `--mio-visual-width` / `--mio-visual-height` | `visual` |
+| `--mio-inset-top` / `-right` / `-bottom` / `-left` | `insets` |
+| `--mio-ime-height` | `ime.height` |
 
-怎么选：
+变量只表达数据，不表达策略：要"键盘把底部元素顶起来"，自己写公式。
 
-- 元素**自己已经**用 `--mio-inset-bottom` 留过安全区 → 用 `--mio-ime-lift` 上移，不要再用
-  `--mio-safe-bottom`，否则会把导航栏算两次；
-- 元素直接贴屏幕底部 → 用 `--mio-safe-bottom` 留白；
-- 列表/滚动容器的内容留白 → `--mio-ime-height` 或 `--mio-safe-bottom`。
+### 三种常见布局
+
+**整屏背景**（背景铺到系统栏下，内容各管各的）：
 
 ```css
-/* 固定在底部的输入区：安全区用 padding，键盘只做位移（合成器完成，不重排） */
+html, body { margin: 0; height: 100%; }
+.app-shell { min-height: var(--mio-layout-height, 100dvh); }
+```
+
+**内容避开键盘**（列表、表单；键盘出现时容器变矮）：
+
+```css
+.screen {
+  height: var(--mio-visual-height, 100dvh);
+  overflow: auto;
+  padding-bottom: max(var(--mio-ime-height, 0px), var(--mio-inset-bottom, 0px));
+}
+```
+
+**贴底输入区**（安全区用 padding，键盘只做位移——合成器动画，不重排）：
+
+```css
 .composer {
   position: fixed;
   right: 0;
   bottom: 0;
   left: 0;
   padding-bottom: var(--mio-inset-bottom, env(safe-area-inset-bottom, 0px));
-  transform: translateY(calc(-1 * var(--mio-ime-lift, 0px)));
+  transform: translateY(calc(-1 * max(var(--mio-ime-height, 0px) - var(--mio-inset-bottom, 0px), 0px)));
   will-change: transform;
 }
 ```
 
-注意 `padding` / `height` 不要跟着输入法变：那是布局，会重排；只有 `transform` 和
-`opacity` 是合成器动画。输入法收起时，壳和 `visualViewport` 的时序不同，所以**只认**
-`--mio-ime-lift` / `app.viewport`，不要再混用 `visualViewport` 的差值。
+`padding` / `height` 不要跟着键盘每帧变：那是布局，会重排；只有 `transform` 和 `opacity`
+是合成器动画。
 
-在真实浏览器里（`mio dev` 的 web 预览，或没有视口桥的旧壳），bootstrap 退回到
-`visualViewport`：`--mio-ime-height` / `--mio-ime-lift` / `--mio-safe-bottom` 照常可用，
-但 JS 读不到安全区，`--mio-inset-*` 保持未设置，由使用处的 `env()` 兜底。
+在壳里**不要**再混用 `visualViewport`：它的时序和壳上报的不一致。真实浏览器里
+（`mio dev` 的预览，或没有视口桥的旧壳），bootstrap 退回到 `visualViewport` 填
+`--mio-ime-height` / `--mio-visual-*` / `--mio-layout-*`；安全区在浏览器里读不到，
+`--mio-inset-*` 保持未设置，由使用处的 `env()` 兜底。
 
 ### 系统栏
 

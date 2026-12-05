@@ -480,17 +480,15 @@
   /**
    * Layout contract between the shell and the page.
    *
-   * One snapshot carries everything a page needs to lay itself out: the visible
-   * size, the safe areas and the IME height. The variables below are the derived
-   * numbers, so pages do not repeat the "keyboard minus navigation bar" arithmetic
-   * that is easy to get wrong:
+   * The snapshot keeps four things apart — layout, visual, insets, ime — and the
+   * variables below mirror those numbers only. Pages do the arithmetic they
+   * actually want (for example `max(ime, inset-bottom)`) instead of consuming a
+   * derived value that guessed the intent:
    *
-   *   --mio-inset-*        safe areas (cutout, status bar, navigation bar)
-   *   --mio-ime-height     keyboard height, 0 when closed
-   *   --mio-ime-lift       how far a bottom-fixed element must move up when its
-   *                        own padding already covers the navigation bar
-   *   --mio-safe-bottom    everything the system covers at the bottom
-   *   --mio-viewport-*     visible size, IME excluded
+   *   --mio-layout-width/height   the window; unchanged when the keyboard opens
+   *   --mio-visual-width/height   what is visible; height excludes the keyboard
+   *   --mio-inset-*               system bars and cutout, keyboard excluded
+   *   --mio-ime-height            keyboard height, 0 when closed
    */
   function installViewport() {
     if (window.__MIO_VIEWPORT__) return;
@@ -514,26 +512,25 @@
       });
     }
 
+    function px(value) {
+      return (typeof value === "number" && value > 0 ? value : 0) + "px";
+    }
+
     function write(viewport) {
       if (!viewport) return;
       var insets = viewport.insets || {};
       var ime = viewport.ime || {};
+      var layout = viewport.layout || {};
+      var visual = viewport.visual || {};
       var sides = ["top", "right", "bottom", "left"];
-      var bottom = typeof insets.bottom === "number" && insets.bottom > 0 ? insets.bottom : 0;
-      var imeHeight = typeof ime.height === "number" && ime.height > 0 ? ime.height : 0;
       for (var i = 0; i < sides.length; i++) {
-        var value = insets[sides[i]];
-        setVar("--mio-inset-" + sides[i], (typeof value === "number" && value > 0 ? value : 0) + "px");
+        setVar("--mio-inset-" + sides[i], px(insets[sides[i]]));
       }
-      setVar("--mio-ime-height", imeHeight + "px");
-      setVar("--mio-ime-lift", Math.max(0, imeHeight - bottom) + "px");
-      setVar("--mio-safe-bottom", Math.max(imeHeight, bottom) + "px");
-      if (typeof viewport.width === "number") {
-        setVar("--mio-viewport-width", viewport.width + "px");
-      }
-      if (typeof viewport.height === "number") {
-        setVar("--mio-viewport-height", viewport.height + "px");
-      }
+      setVar("--mio-ime-height", px(ime.height));
+      setVar("--mio-layout-width", px(layout.width));
+      setVar("--mio-layout-height", px(layout.height));
+      setVar("--mio-visual-width", px(visual.width));
+      setVar("--mio-visual-height", px(visual.height));
     }
 
     function refresh() {
@@ -549,8 +546,8 @@
    * Fallback for real browsers and for shells older than `platform.viewport`.
    *
    * Safe-area insets cannot be read from JS there, so the `--mio-inset-*`
-   * variables keep their `env()` fallback at the point of use; the IME and the
-   * visible height still work through `visualViewport`, which is exactly what a
+   * variables keep their `env()` fallback at the point of use; the keyboard and
+   * the visible height still work through `visualViewport`, which is what a
    * desktop browser and an adjustResize WebView provide.
    */
   var browserViewportInstalled = false;
@@ -560,12 +557,13 @@
     var viewport = window.visualViewport;
     if (!viewport) return;
     function update() {
-      var ime = Math.max(0, window.innerHeight - viewport.height);
+      var layoutHeight = window.innerHeight;
+      var ime = Math.max(0, layoutHeight - viewport.height);
       setVar("--mio-ime-height", ime.toFixed(2) + "px");
-      setVar("--mio-ime-lift", ime.toFixed(2) + "px");
-      setVar("--mio-safe-bottom", ime.toFixed(2) + "px");
-      setVar("--mio-viewport-height", viewport.height.toFixed(2) + "px");
-      setVar("--mio-viewport-width", viewport.width.toFixed(2) + "px");
+      setVar("--mio-layout-width", document.documentElement.clientWidth + "px");
+      setVar("--mio-layout-height", layoutHeight + "px");
+      setVar("--mio-visual-width", viewport.width.toFixed(2) + "px");
+      setVar("--mio-visual-height", viewport.height.toFixed(2) + "px");
     }
     update();
     viewport.addEventListener("resize", update);

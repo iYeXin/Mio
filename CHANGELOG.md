@@ -5,6 +5,13 @@
 
 ## 未发布
 
+- **视口契约改为四段式（破坏性）**：`platform.viewport()` / `app.viewport` 从
+  `{ width, height, insets, ime, scale }` 改成 `{ layout, visual, insets, ime, scale }`。
+  `layout` 是窗口（键盘弹出时不变），`visual` 是实际可见区域（高度扣掉键盘，对应浏览器的
+  `visualViewport`），`insets` 只含系统栏与刘海，`ime` 只含键盘——不再把键盘折进 `height`，
+  也没有「这个高度到底含不含键盘」的歧义。CSS 变量同步拆成 `--mio-layout-*` 与
+  `--mio-visual-*`，并去掉表达策略的 `--mio-ime-lift` / `--mio-safe-bottom`：
+  需要「顶起」的地方按 `max(ime, inset-bottom)` 自己组合；
 - **桥 token 不再随页面公开**：origin 端口由应用 id 推导（为了 storage 稳定），同机其他
   进程猜得到端口，之前可以直接 `GET /` 从 `window.__MIO_BOOT__` 里拿到 token，进而接管
   桥。现在壳先加载 `/__mio__/open?__mio_token=…`，该路由校验 token、写 `__mio_token`
