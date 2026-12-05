@@ -45,6 +45,8 @@ window.__MIO__; // { platform: "android" | "windows", apiVersion: "1.0.0", theme
 
 ## 调用与事件
 
+交互式调用（文件选择器、权限对话框）不设 RPC 超时：Mio.invoke 接受 { timeoutMs }， 表示以用户操作为准。
+
 | 成员 | 说明 |
 |---|---|
 | `Mio.ready` | 等待 WebSocket 连接与握手完成 |
@@ -383,6 +385,7 @@ await downloads.save("big.bin", blob);             // 二进制走 blob 端点
 | `files.open(location, path, options?)` | 二进制读，返回标准 `Response` |
 | `files.save(location, path, data)` | 二进制写，原子写 |
 | `files.attach(path)` | 仅桌面：注册绝对目录，返回 `LocationInfo` |
+| `files.requestDocuments()` | 仅 Android：弹出目录选择器并持久化授权，返回 `LocationInfo` 或 `null`（取消） |
 
 规则：
 
@@ -392,6 +395,7 @@ await downloads.save("big.bin", blob);             // 二进制走 blob 端点
 - 集合（Android 的相册/下载）由 MediaStore 写入，落在 `<Pictures|Download>/<应用名>/` 下，
   同名文件是新文件（Android 允许），需要覆盖时先 iles.remove；
 - 集合需要 Android 10（API 29）及以上；更早的系统上位置仍会列出，调用返回 `UNSUPPORTED`；
+- documents 只在用户授权过目录之后才出现，授权跨重启保留；
 - 集合的二进制读写经过一个临时文件中转（平台通道不能流式传输），多一次拷贝，换来
   Range、原子性与取消语义和普通文件一致。
 

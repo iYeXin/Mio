@@ -141,6 +141,21 @@ class MioLocations {
     return location;
   }
 
+  /// Registers a collection discovered at runtime (SAF).
+  MioLocation addCollection(String name, String uri) {
+    final existing = byName(name);
+    if (existing != null) return existing;
+    final location = MioLocation(
+      name: name,
+      kind: 'collection',
+      uri: uri,
+      readable: true,
+      writable: true,
+    );
+    _entries.add(location);
+    return location;
+  }
+
   /// Absolute path for [relative] inside [location].
   ///
   /// Rejects absolute inputs and anything that normalises outside the location

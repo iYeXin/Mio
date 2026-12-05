@@ -66,6 +66,31 @@ abstract interface class MediaStoreClient {
   Future<bool> remove(String collection, String name);
 }
 
+/// Shared channel call: one error mapping for every collection backend.
+Future<Object?> invokeStore(
+  MethodChannel channel,
+  String method,
+  Map<String, Object?> arguments,
+) async {
+  try {
+    return await channel.invokeMethod<Object?>(method, arguments);
+  } on PlatformException catch (error) {
+    final code = switch (error.code) {
+      'UNSUPPORTED' => 'UNSUPPORTED',
+      'FS_NOT_FOUND' => 'FS_NOT_FOUND',
+      'FS_FORBIDDEN' => 'FS_FORBIDDEN',
+      'BAD_REQUEST' => 'BAD_REQUEST',
+      _ => 'FS_ERROR',
+    };
+    throw MioApiException(code, error.message ?? 'Collection call failed', error.details);
+  } on MissingPluginException {
+    throw const MioApiException(
+      'UNSUPPORTED',
+      'Collections are not available in this shell',
+    );
+  }
+}
+
 /// Codec-backed implementation; the Kotlin side does the MediaStore work.
 class ChannelMediaStore implements MediaStoreClient {
   ChannelMediaStore({
@@ -80,22 +105,8 @@ class ChannelMediaStore implements MediaStoreClient {
   @override
   final bool supported;
 
-  Future<Object?> _call(String method, Map<String, Object?> arguments) async {
-    try {
-      return await _channel.invokeMethod<Object?>(method, arguments);
-    } on PlatformException catch (error) {
-      throw MioApiException(
-        error.code == 'UNSUPPORTED' ? 'UNSUPPORTED' : 'FS_ERROR',
-        error.message ?? 'MediaStore call failed',
-        error.details,
-      );
-    } on MissingPluginException {
-      throw const MioApiException(
-        'UNSUPPORTED',
-        'MediaStore is not available in this shell',
-      );
-    }
-  }
+  Future<Object?> _call(String method, Map<String, Object?> arguments) =>
+      invokeStore(_channel, method, arguments);
 
   @override
   Future<List<MediaEntry>> list(String collection, String subpath) async {
@@ -230,5 +241,94 @@ class InMemoryMediaStore implements MediaStoreClient {
 
   void put(String collection, String name, Uint8List bytes) {
     _bytes[_key(collection, name)] = bytes;
+  }
+}
+
+/// A SAF folder: one directory tree the user granted, kept across restarts.
+abstract interface class SafStore implements MediaStoreClient {
+  /// The granted tree URI, or null when nothing has been granted yet.
+  Future<String?> treeUri();
+
+  /// Opens the system folder picker; null when the user cancels.
+  Future<Map<String, Object?>?> request();
+}
+
+/// Channel-backed SAF client; the Kotlin side owns the persisted grant.
+class ChannelSaf implements SafStore {
+  ChannelSaf({MethodChannel? channel, required this.cacheDir})
+      : _channel = channel ?? const MethodChannel('mio/runtime');
+
+  final MethodChannel _channel;
+  final String cacheDir;
+
+  @override
+  bool get supported => true;
+
+  @override
+  Future<String?> treeUri() async {
+    final value = await invokeStore(_channel, 'files.saf.treeUri', const <String, Object?>{});
+    return value is String && value.isNotEmpty ? value : null;
+  }
+
+  @override
+  Future<Map<String, Object?>?> request() async {
+    final value = await invokeStore(_channel, 'files.saf.request', const <String, Object?>{});
+    return value is Map ? value.cast<String, Object?>() : null;
+  }
+
+  @override
+  Future<List<MediaEntry>> list(String collection, String subpath) async {
+    final value = await invokeStore(_channel, 'files.saf.list', <String, Object?>{
+      'subpath': subpath,
+      'cacheDir': cacheDir,
+    });
+    return (value as List<Object?>? ?? const <Object?>[])
+        .whereType<Map<Object?, Object?>>()
+        .map(MediaEntry.fromMap)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<String> export(String collection, String name) async {
+    final value = await invokeStore(_channel, 'files.saf.export', <String, Object?>{
+      'name': name,
+      'cacheDir': cacheDir,
+    });
+    if (value is! String) {
+      throw const MioApiException('FS_ERROR', 'SAF export returned no path');
+    }
+    return value;
+  }
+
+  @override
+  Future<MediaEntry> insert(
+    String collection,
+    String name,
+    String sourcePath, {
+    String? mimeType,
+  }) async {
+    final value = await invokeStore(_channel, 'files.saf.insert', <String, Object?>{
+      'name': name,
+      'sourcePath': sourcePath,
+      'mimeType': mimeType,
+    });
+    final map = value as Map<Object?, Object?>?;
+    if (map == null) {
+      throw const MioApiException('FS_ERROR', 'SAF insert returned no row');
+    }
+    return MediaEntry.fromMap(map);
+  }
+
+  @override
+  Future<MediaEntry?> stat(String collection, String name) async {
+    final value = await invokeStore(_channel, 'files.saf.stat', <String, Object?>{'name': name});
+    final map = value as Map<Object?, Object?>?;
+    return map == null ? null : MediaEntry.fromMap(map);
+  }
+
+  @override
+  Future<bool> remove(String collection, String name) async {
+    final value = await invokeStore(_channel, 'files.saf.remove', <String, Object?>{'name': name});
+    return value == true;
   }
 }

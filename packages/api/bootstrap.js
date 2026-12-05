@@ -259,11 +259,17 @@
         method: method,
         params: params || {}
       });
-      var timer = setTimeout(function () {
-        if (!pending.has(id)) return;
-        pending.delete(id);
-        reject(MioError("MIO_TIMEOUT", "Mio call timed out: " + method));
-      }, timeoutMs || 30000);
+      // timeoutMs: 0 disables the deadline: interactive calls (a file picker,
+      // a permission dialog) end when the user answers, not when a timer fires.
+      var deadline = timeoutMs === undefined ? 30000 : timeoutMs;
+      var timer = 0;
+      if (deadline > 0) {
+        timer = setTimeout(function () {
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          reject(MioError("MIO_TIMEOUT", "Mio call timed out: " + method));
+        }, deadline);
+      }
       pending.set(id, { resolve: resolve, reject: reject, timer: timer });
 
       if (socket && socket.readyState === WebSocket.OPEN) {
@@ -275,8 +281,8 @@
     });
   }
 
-  function invoke(method, params) {
-    return request(method, params, 30000);
+  function invoke(method, params, timeoutMs) {
+    return request(method, params, timeoutMs === undefined ? 30000 : timeoutMs);
   }
 
   function blobUrl(path, location) {

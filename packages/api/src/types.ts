@@ -41,7 +41,11 @@ export interface MioBridge {
   readonly ready: Promise<{ apiVersion: string; platform: string; app: Record<string, unknown> }>;
   /** Transport state; changes are reported as the `bridge.state` event. */
   readonly state: BridgeState;
-  invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  invoke<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeoutMs?: number },
+  ): Promise<T>;
   on(name: string, handler: (data: unknown) => void): () => void;
   off(name: string, handler: (data: unknown) => void): void;
   once(name: string, handler: (data: unknown) => void): () => void;

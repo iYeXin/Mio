@@ -2,6 +2,7 @@ package dev.mio.mio_shell
 
 import android.Manifest
 import android.app.UiModeManager
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Color
@@ -32,6 +33,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var channel: MethodChannel
 
     private var pendingStorage: MethodChannel.Result? = null
+    private var pendingTree: MethodChannel.Result? = null
     private var pendingStorageType: String = "images"
 
     /**
@@ -281,6 +283,12 @@ class MainActivity : FlutterActivity() {
                 "files.mediaStore.list", "files.mediaStore.export",
                 "files.mediaStore.insert", "files.mediaStore.stat",
                 "files.mediaStore.remove" -> handleMediaStore(call, result)
+
+                "files.saf.request" -> requestDocuments(result)
+                "files.saf.hasGrant" -> result.success(SafFacade(applicationContext).hasGrant())
+                "files.saf.treeUri" -> result.success(SafFacade(applicationContext).treeUriString())
+                "files.saf.list", "files.saf.export", "files.saf.insert",
+                "files.saf.stat", "files.saf.remove" -> handleSaf(call, result)
 
                 else -> result.notImplemented()
             }
@@ -587,7 +595,72 @@ class MainActivity : FlutterActivity() {
      * API 33 split the old storage permission into per-type ones; asking for
      * images when the caller wanted video reported the wrong answer.
      */
-    // ------------------------------------------------------------------ files
+    private fun requestDocuments(result: MethodChannel.Result) {
+        if (pendingTree != null) {
+            result.error("BUSY", "A folder picker is already open", null)
+            return
+        }
+        pendingTree = result
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+            )
+        }
+        startActivityForResult(intent, REQUEST_DOCUMENTS_TREE)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_DOCUMENTS_TREE) {
+            val pending = pendingTree
+            pendingTree = null
+            val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (uri == null) {
+                pending?.success(null)
+                return
+            }
+            try {
+                val facade = SafFacade(applicationContext)
+                facade.accept(uri)
+                pending?.success(facade.info())
+            } catch (error: Exception) {
+                pending?.error("FS_ERROR", error.message ?: "Could not keep the grant", null)
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun handleSaf(call: MethodCall, result: MethodChannel.Result) {
+        executor.execute {
+            try {
+                val facade = SafFacade(applicationContext)
+                val value: Any? = when (call.method) {
+                    "files.saf.list" -> facade.list(call.argument<String>("subpath"))
+                    "files.saf.export" -> facade.export(
+                        call.argument<String>("name") ?: "",
+                        call.argument<String>("cacheDir") ?: cacheDir.absolutePath,
+                    )
+                    "files.saf.insert" -> facade.insert(
+                        call.argument<String>("name") ?: "",
+                        call.argument<String>("sourcePath") ?: "",
+                        call.argument<String>("mimeType"),
+                    )
+                    "files.saf.stat" -> facade.stat(call.argument<String>("name") ?: "")
+                    else -> facade.remove(call.argument<String>("name") ?: "")
+                }
+                runOnUiThread { result.success(value) }
+            } catch (error: SafException) {
+                runOnUiThread { result.error(error.code, error.message, null) }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    result.error("FS_ERROR", error.message ?: "SAF failed", null)
+                }
+            }
+        }
+    }
+
 
     /**
      * MediaStore work runs off the main thread: inserting a file copies its
@@ -907,6 +980,7 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
+        private const val REQUEST_DOCUMENTS_TREE = 4711
         private const val REQUEST_STORAGE = 7003
         private const val REQUEST_PERMISSION = 7004
 

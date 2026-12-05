@@ -462,9 +462,13 @@ export async function getMio(): Promise<MioBridge> {
   return await waitForBridge();
 }
 
-async function invoke<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+async function invoke<T>(
+  method: string,
+  params?: Record<string, unknown>,
+  options?: { timeoutMs?: number },
+): Promise<T> {
   const bridge = await getMio();
-  return await bridge.invoke<T>(method, params);
+  return await bridge.invoke<T>(method, params, options);
 }
 
 async function subscribeProcessStream(
@@ -694,8 +698,12 @@ export const Mio = {
   async onState(handler: (state: BridgeState) => void): Promise<() => void> {
     return onEvent("bridge.state", ({ state }) => handler(state));
   },
-  async invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
-    return await invoke<T>(method, params);
+  async invoke<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeoutMs?: number },
+  ): Promise<T> {
+    return await invoke<T>(method, params, options);
   },
   on: onEvent,
   off: offEvent,
@@ -953,6 +961,14 @@ export const files = {
   },
   /** Desktop only: adds an absolute directory as a location. */
   attach: (path: string): Promise<LocationInfo> => invoke("files.attach", { path }),
+  /**
+   * Android only: opens the folder picker and keeps the grant.
+   *
+   * Resolves with the new documents location, or null when the user cancels.
+   * The grant survives restarts, so the location comes back on the next launch.
+   */
+  requestDocuments: (): Promise<LocationInfo | null> =>
+    invoke("files.requestDocuments", undefined, NO_TIMEOUT),
 };
 
 export interface HttpRequestOptions {
@@ -1113,22 +1129,25 @@ export const http = {
  * Picked files are copied into the sandbox before they are returned, so every
  * path from `openFile` / `openFiles` is usable with `fs.*` straight away.
  */
+/** Interactive calls end when the user answers, not when a timer fires. */
+const NO_TIMEOUT = { timeoutMs: 0 };
+
 export const dialog = {
   openFile: (extensions?: string[]): Promise<string | null> =>
-    invoke("dialog.openFile", { extensions }),
+    invoke("dialog.openFile", { extensions }, NO_TIMEOUT),
   openFiles: (extensions?: string[]): Promise<string[]> =>
-    invoke("dialog.openFiles", { extensions }),
+    invoke("dialog.openFiles", { extensions }, NO_TIMEOUT),
   /**
    * Directory picker. Desktop only: Android answers with a `content://` tree
    * URI that no `fs.*` method can read, so it reports `UNSUPPORTED` there.
    */
-  openDirectory: (): Promise<string | null> => invoke("dialog.openDirectory"),
+  openDirectory: (): Promise<string | null> => invoke("dialog.openDirectory", undefined, NO_TIMEOUT),
   /**
    * Save dialog that returns a path to write later. Desktop only: Android's
    * Storage Access Framework never hands out a writable path; use `saveBytes`.
    */
   saveFile: (suggestedName?: string): Promise<string | null> =>
-    invoke("dialog.saveFile", { suggestedName }),
+    invoke("dialog.saveFile", { suggestedName }, NO_TIMEOUT),
   /**
    * Save dialog that writes the bytes itself — the Android-compatible shape.
    *
@@ -1161,7 +1180,7 @@ export const notify = {
     title: string;
     body?: string;
     id?: number;
-  }): Promise<{ id: number; requested?: boolean }> => invoke("notify.send", options),
+  }): Promise<{ id: number; requested?: boolean }> => invoke("notify.send", options, NO_TIMEOUT),
   /** Ongoing progress notification (Android); update it from your download loop. */
   progress: (options: {
     id?: number;
@@ -1170,7 +1189,7 @@ export const notify = {
     progress: number;
     max?: number;
   }): Promise<{ id: number; requested?: boolean }> =>
-    invoke("notify.progress", options),
+    invoke("notify.progress", options, NO_TIMEOUT),
   cancel: (id: number): Promise<{ cancelled: boolean }> =>
     invoke("notify.cancel", { id }),
   /**
@@ -1196,10 +1215,10 @@ export const media = {
    * picked image into `media/` inside the sandbox. Resolves to null when the
    * user cancels.
    */
-  pickImage: (): Promise<PickedImage | null> => invoke("media.pickImage"),
+  pickImage: (): Promise<PickedImage | null> => invoke("media.pickImage", undefined, NO_TIMEOUT),
   /** Android system photo picker with multi-select; empty when cancelled. */
   pickImages: (options?: { max?: number }): Promise<PickedImage[]> =>
-    invoke("media.pickImages", options ?? {}),
+    invoke("media.pickImages", options ?? {}, NO_TIMEOUT),
 
   /**
    * Copies an image from the sandbox into the system gallery (Android) and
@@ -1255,7 +1274,11 @@ export const permissions = {
   },
   /** Asks the system; resolves with the answer, including `permanentlyDenied`. */
   request: async (name: PermissionName): Promise<PermissionState> => {
-    const result = await invoke<{ state: PermissionState }>("permissions.request", { name });
+    const result = await invoke<{ state: PermissionState }>(
+      "permissions.request",
+      { name },
+      NO_TIMEOUT,
+    );
     return result.state;
   },
   /** Opens this app's system settings — the only way out of `permanentlyDenied`. */
@@ -1276,7 +1299,7 @@ export const storage = {
   request: (options?: {
     type?: "images" | "video";
   }): Promise<{ granted: boolean; scoped: boolean }> =>
-    invoke("storage.request", options ?? {}),
+    invoke("storage.request", options ?? {}, NO_TIMEOUT),
 };
 
 export const foreground = {

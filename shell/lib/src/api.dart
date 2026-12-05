@@ -55,6 +55,7 @@ class MioApi with WidgetsBindingObserver {
     required this.windowActions,
     KnownFolders? knownFolders,
     MediaStoreClient? mediaStore,
+    SafStore? saf,
     this.asar,
   })  : _fsRoot = Directory(p.join(dataDir.path, 'app')),
         platformActions = createPlatformActions(platformName) {
@@ -66,6 +67,10 @@ class MioApi with WidgetsBindingObserver {
                 supported: true,
                 cacheDir: p.join(dataDir.path, 'tmp'),
               )
+            : null);
+    _saf = saf ??
+        (platformName == 'android'
+            ? ChannelSaf(cacheDir: p.join(dataDir.path, 'tmp'))
             : null);
     _locations = MioLocations(
       sandboxRoot: _fsRoot.path,
@@ -118,6 +123,7 @@ class MioApi with WidgetsBindingObserver {
   final Directory _fsRoot;
   late final MioLocations _locations;
   late final MediaStoreClient? _mediaStore;
+  late final SafStore? _saf;
   final Map<String, List<String>> _pendingUploads = <String, List<String>>{};
 
   /// Devtools are available when configured explicitly, otherwise in dev only.
@@ -534,7 +540,7 @@ class MioApi with WidgetsBindingObserver {
         return <String, Object?>{'url': factory(blobPath)};
 
       case 'files.locations':
-        return _filesLocations();
+        return await _filesLocations();
       case 'files.list':
         return await _filesList(params);
       case 'files.readText':
@@ -549,6 +555,8 @@ class MioApi with WidgetsBindingObserver {
         return _filesUrl(params);
       case 'files.attach':
         return _filesAttach(params);
+      case 'files.requestDocuments':
+        return await _filesRequestDocuments();
       case 'clipboard.readText':
         return (await Clipboard.getData(Clipboard.kTextPlain))?.text;
       case 'clipboard.writeText':
@@ -1231,8 +1239,44 @@ class MioApi with WidgetsBindingObserver {
   // ---------------------------------------------------------------- locations
 
   /// Every place this app can read or write, sandbox first.
-  List<Map<String, Object?>> _filesLocations() =>
-      _locations.all.map((location) => location.toJson()).toList();
+  ///
+  /// `documents` only appears once the user granted a folder (SAF), so the list
+  /// is refreshed first.
+  Future<List<Map<String, Object?>>> _filesLocations() async {
+    await _registerDocuments();
+    return _locations.all.map((location) => location.toJson()).toList();
+  }
+
+  Future<void> _registerDocuments() async {
+    final saf = _saf;
+    if (saf == null || _locations.byName('documents') != null) return;
+    String? uri;
+    try {
+      uri = await saf.treeUri();
+    } on MioApiException {
+      // No SAF backend (older shell or a test host): the location is simply
+      // absent, exactly like a user who has not granted a folder yet.
+      return;
+    }
+    if (uri == null) return;
+    _locations.addCollection('documents', uri);
+  }
+
+  Future<Object?> _filesRequestDocuments() async {
+    final saf = _saf;
+    if (saf == null) {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'Folder access is only available on Android',
+      );
+    }
+    final info = await saf.request();
+    if (info == null) return null;
+    final name = info['name'] as String? ?? 'documents';
+    final uri = info['uri'] as String? ?? '';
+    _locations.addCollection(name, uri);
+    return info;
+  }
 
   MioLocation _requireLocation(Map<String, dynamic> params) {
     final name = _optionalString(params, 'location') ?? 'sandbox';
@@ -1249,7 +1293,17 @@ class MioApi with WidgetsBindingObserver {
   String resolveLocationPath(String location, String path) =>
       _locations.pathFor(location, path);
 
-  MediaStoreClient _requireMediaStore(MioLocation location) {
+  MediaStoreClient _collectionStore(MioLocation location) {
+    if (location.name == 'documents') {
+      final saf = _saf;
+      if (saf == null) {
+        throw MioApiException(
+          'UNSUPPORTED',
+          'The documents location needs SAF',
+        );
+      }
+      return saf;
+    }
     final store = _mediaStore;
     if (store == null) {
       throw MioApiException(
@@ -1283,7 +1337,7 @@ class MioApi with WidgetsBindingObserver {
     final location = _requireLocation(params);
     final subpath = _optionalString(params, 'path') ?? '';
     if (location.kind == 'collection') {
-      final rows = await _requireMediaStore(location).list(location.name, subpath);
+      final rows = await _collectionStore(location).list(location.name, subpath);
       return rows
           .map((row) => <String, Object?>{
                 'name': row.name,
@@ -1314,7 +1368,7 @@ class MioApi with WidgetsBindingObserver {
     final location = _requireLocation(params);
     final path = _requiredString(params, 'path');
     if (location.kind == 'collection') {
-      final temp = await _requireMediaStore(location).export(location.name, path);
+      final temp = await _collectionStore(location).export(location.name, path);
       try {
         return await _readTextAt(temp);
       } finally {
@@ -1333,7 +1387,7 @@ class MioApi with WidgetsBindingObserver {
       await Directory(p.dirname(temp)).create(recursive: true);
       await _writeTextAt(temp, text);
       try {
-        await _requireMediaStore(location).insert(
+        await _collectionStore(location).insert(
           location.name,
           path,
           temp,
@@ -1352,7 +1406,7 @@ class MioApi with WidgetsBindingObserver {
     final location = _requireLocation(params);
     final path = _requiredString(params, 'path');
     if (location.kind == 'collection') {
-      return await _requireMediaStore(location).remove(location.name, path);
+      return await _collectionStore(location).remove(location.name, path);
     }
     if (location.root == null) {
       throw MioApiException(
@@ -1371,7 +1425,7 @@ class MioApi with WidgetsBindingObserver {
     final location = _requireLocation(params);
     final path = _requiredString(params, 'path');
     if (location.kind == 'collection') {
-      final row = await _requireMediaStore(location).stat(location.name, path);
+      final row = await _collectionStore(location).stat(location.name, path);
       if (row == null) return null;
       return <String, Object?>{
         'type': 'file',
@@ -1393,7 +1447,7 @@ class MioApi with WidgetsBindingObserver {
     final location = _requireLocation(params);
     final path = _requiredString(params, 'path');
     if (location.kind == 'collection') {
-      final temp = await _requireMediaStore(location).export(location.name, path);
+      final temp = await _collectionStore(location).export(location.name, path);
       return <String, Object?>{'url': factory(temp)};
     }
     final absolute = _locations.pathFor(location.name, path);
@@ -1421,7 +1475,7 @@ class MioApi with WidgetsBindingObserver {
     if (entry.kind != 'collection') {
       return _locations.pathFor(location, path);
     }
-    final store = _requireMediaStore(entry);
+    final store = _collectionStore(entry);
     if (!forWrite) return await store.export(location, path);
     final temp = _tempPath('upload');
     await Directory(p.dirname(temp)).create(recursive: true);
@@ -1436,7 +1490,7 @@ class MioApi with WidgetsBindingObserver {
     final entry = _locations.byName(pending[0]);
     try {
       if (entry != null && entry.kind == 'collection') {
-        await _requireMediaStore(entry).insert(pending[0], pending[1], tempPath);
+        await _collectionStore(entry).insert(pending[0], pending[1], tempPath);
       }
     } finally {
       await _deleteQuietly(tempPath);
