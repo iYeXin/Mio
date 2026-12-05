@@ -14,7 +14,7 @@ import {
 export type { OpenOptions, SaveBody, SaveOptions } from "./blobs.js";
 
 /** Bridge contract version implemented by this package; mirrors the shell. */
-export const MIO_API_VERSION = "1.0.0";
+export const MIO_API_VERSION = "2.0.0";
 
 export type {
   BridgeState,

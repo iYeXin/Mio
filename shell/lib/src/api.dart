@@ -31,7 +31,7 @@ import 'window_actions.dart';
 
 export 'errors.dart' show MioApiException;
 
-const String mioApiVersion = '1.0.0';
+const String mioApiVersion = '2.0.0';
 
 /// Color the shell paints behind the Android status bar (set via platform.setSystemBars).
 final ValueNotifier<Color?> mioSystemBarColor = ValueNotifier<Color?>(null);

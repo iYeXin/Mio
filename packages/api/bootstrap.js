@@ -261,7 +261,7 @@
       });
       // timeoutMs: 0 disables the deadline: interactive calls (a file picker,
       // a permission dialog) end when the user answers, not when a timer fires.
-      var deadline = timeoutMs === undefined ? 30000 : timeoutMs;
+      var deadline = timeoutMs === undefined ? 0 : timeoutMs;
       var timer = 0;
       if (deadline > 0) {
         timer = setTimeout(function () {
@@ -282,7 +282,11 @@
   }
 
   function invoke(method, params, timeoutMs) {
-    return request(method, params, timeoutMs === undefined ? 30000 : timeoutMs);
+    // No deadline by default: a file picker, a share sheet or a long process.exec
+    // ends when the work ends, not when a timer fires. Liveness is the heartbeat's
+    // job - a hung shell misses one ping and the socket closes, which rejects
+    // every pending call with MIO_DISCONNECTED. Pass a timeoutMs to bound a call.
+    return request(method, params, timeoutMs);
   }
 
   function blobUrl(path, location) {

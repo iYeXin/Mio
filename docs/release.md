@@ -6,8 +6,8 @@ Mio 有三个独立演进的版本号：
 
 | 版本 | 位置 | 含义 |
 |---|---|---|
-| `MIO_CLI_VERSION` | 各 `package.json`（`packages/cli/src/constants.ts` 从它派生） | CLI 与 npm 包的版本，当前 `0.2.15` |
-| `MIO_API_VERSION` | `packages/cli/src/constants.ts`、`shell/lib/src/api.dart`、`@iyexin/mio-api` | 桥契约版本，当前 `1.0.0` |
+| `MIO_CLI_VERSION` | 各 `package.json`（`packages/cli/src/constants.ts` 从它派生） | CLI 与 npm 包的版本，当前 `2.0.0` |
+| `MIO_API_VERSION` | `packages/cli/src/constants.ts`、`shell/lib/src/api.dart`、`@iyexin/mio-api` | 桥契约版本，当前 `2.0.0` |
 | `mioTemplateVersion` | `shell/lib/src/api.dart` | 壳模板版本 |
 
 规则：
@@ -63,11 +63,11 @@ git tag -a v0.1.0 -m "Mio 0.1.0"
 git push --follow-tags
 ```
 
-标签名与 CLI 版本一致（当前是 `v0.2.15`），CHANGELOG 用同一节。
+标签名与 CLI 版本一致（当前是 `v2.0.0`），CHANGELOG 用同一节。
 
-## 当前状态（0.2.15）
+## 当前状态（2.0.0）
 
-- 版本：CLI / API 包 `0.2.15`，桥契约 `1.0.0`；
+- 版本：CLI / API 包 `2.0.0`，桥契约 `2.0.0`；
 - 模板：universal ≈ 54 MB、arm64 ≈ 19 MB、Windows 目录 ≈ 29 MB，全部由 release 工作流同批构建；
 - 测试：`flutter test` 113、CLI 19、android-tools 24（其中 6 个需要本机 Android SDK，
   没有时跳过），端到端 18/18（Windows 11 + Android 12，2026-11-07 的记录）；

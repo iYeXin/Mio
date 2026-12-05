@@ -45,7 +45,9 @@ window.__MIO__; // { platform: "android" | "windows", apiVersion: "1.0.0", theme
 
 ## 调用与事件
 
-交互式调用（文件选择器、权限对话框）不设 RPC 超时：Mio.invoke 接受 { timeoutMs }， 表示以用户操作为准。
+RPC 默认**没有截止时间**：文件选择器、分享面板、`process.exec` 这类调用以实际完成为准。
+连接断了由心跳检测（约 4 秒无响应即关闭），所有挂起的请求以 `MIO_DISCONNECTED` 拒绝。
+需要上限时传 `{ timeoutMs }`（毫秒），`0` 等价于不设上限。
 
 | 成员 | 说明 |
 |---|---|

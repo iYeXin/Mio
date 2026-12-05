@@ -11,7 +11,7 @@ const cliPackage = require("../package.json") as { version: string };
  * `apiVersion` reported by `@iyexin/mio-api`. Bump the major version only on breaking
  * bridge changes; the shell refuses to load an app requiring a newer major.
  */
-export const MIO_API_VERSION = "1.0.0";
+export const MIO_API_VERSION = "2.0.0";
 
 /**
  * Version stamped into generated manifests and used to pick the release assets.
