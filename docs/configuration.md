@@ -115,7 +115,7 @@ WebView 加载期间都保持，页面加载完成后再切到页面；只要 `s
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `abi` | `arm64` | `arm64` / `universal` / `x64` |
-| `minSdk` | 24 | 最低系统版本 |
+| `minSdk` | 模板的值 | 写进 APK 的 `<uses-sdk>`；只能等于或高于模板的最低版本（当前 24），调低会在构建时报错 |
 | `pageSize` | 16 | 对齐页大小（4 或 16 KB） |
 | `keystore` | — | 签名证书；省略时使用调试证书 |
 | `alias` | — | 证书别名 |
@@ -134,6 +134,35 @@ WebView 加载期间都保持，页面加载完成后再切到页面；只要 `s
 签名密码只通过环境变量读取，不写入配置或命令行参数。
 
 `--format aab` 会忽略 `abi`，固定使用 universal 模板；Play 负责按 ABI 拆分下发。
+
+## capabilities
+
+声明应用真正需要的能力。**只有写了这个字段才会裁剪**；不写时模板原样保留，旧项目行为不变。
+
+```json
+{
+  "capabilities": {
+    "notifications": true,
+    "media": { "read": ["images", "video"], "save": true },
+    "foreground": { "type": "dataSync" }
+  }
+}
+```
+
+| 字段 | 效果 |
+|---|---|
+| `notifications` | 保留并确保 `POST_NOTIFICATIONS` 存在 |
+| `media.read` | `"images"` / `"video"` 对应 `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`；同时保留 `READ_EXTERNAL_STORAGE`（API ≤ 32 才需要） |
+| `media.save` | `minSdk < 29` 时保留 `WRITE_EXTERNAL_STORAGE`；29+ 不需要权限 |
+| `foreground` | 保留 `FOREGROUND_SERVICE` 与同类型权限，保留 `<service>`；`true` 等价于 `{ "type": "dataSync" }` |
+
+规则：
+
+- 只处理"已知可裁剪"的权限（通知、媒体、前台服务）。`INTERNET` 和包名派生的权限永远保留；
+- 未声明能力对应的权限与 `<service>` 会在构建时从 APK 清单里移除，Play 的敏感权限审查因此只会看到真正用到的；
+- `{}` 表示"什么可选能力都不需要"，产出只有 `INTERNET` 的清单；
+- 同一份声明会写进 `mio-manifest.json`：`app.info().capabilities` 可读，`features.notify` / `features.storage` 按它报告；
+- `android.foregroundService` 仍然有效；声明 `capabilities.foreground` 等价于同时打开它。
 
 ## windows
 

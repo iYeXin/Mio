@@ -328,3 +328,52 @@ test("createAppAsar keeps per-theme splash images apart", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("createAppAsar records the capability graph", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mio-capabilities-test-"));
+  try {
+    const web = join(root, "web");
+    await mkdir(web, { recursive: true });
+    await writeFile(join(web, "index.html"), "<!doctype html><title>t</title>");
+    const asarPath = join(root, "app.asar");
+    const capabilities = { notifications: true, media: { read: ["images"] } };
+    await createAppAsar({
+      webDir: web,
+      output: asarPath,
+      config: { ...MINIMAL_CONFIG, capabilities },
+    });
+
+    const manifest = JSON.parse(
+      extractFile(asarPath, "mio-manifest.json").toString("utf8"),
+    ) as { capabilities?: unknown; android?: unknown; window: { theme: string } };
+    assert.deepEqual(manifest.capabilities, capabilities);
+    // No foreground capability declared, so the runtime gate stays off.
+    assert.equal(manifest.android, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("createAppAsar turns the foreground gate on from capabilities", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mio-foreground-cap-test-"));
+  try {
+    const web = join(root, "web");
+    await mkdir(web, { recursive: true });
+    await writeFile(join(web, "index.html"), "<!doctype html><title>t</title>");
+    const asarPath = join(root, "app.asar");
+    await createAppAsar({
+      webDir: web,
+      output: asarPath,
+      config: { ...MINIMAL_CONFIG, capabilities: { foreground: { type: "dataSync" } } },
+    });
+
+    const manifest = JSON.parse(
+      extractFile(asarPath, "mio-manifest.json").toString("utf8"),
+    ) as { android?: { foregroundService?: boolean } };
+    // `android.foregroundService` is the single runtime gate; declaring the
+    // capability must imply it, otherwise `foreground.start` would be refused.
+    assert.equal(manifest.android?.foregroundService, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

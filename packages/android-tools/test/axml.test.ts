@@ -54,6 +54,16 @@ function text(element: AxmlElement | undefined, name: string): string | undefine
   return typeof value === "string" ? value : undefined;
 }
 
+function permissionNames(document: AxmlDocument): string[] {
+  return document.root.children
+    .filter((child) => child.name === "uses-permission")
+    .map((child) => text(child, "name") ?? "");
+}
+
+function application(document: AxmlDocument): AxmlElement | undefined {
+  return document.root.children.find((child) => child.name === "application");
+}
+
 test("decodes the template manifest", () => {
   const document = decodeAxml(fixture);
   assert.equal(document.root.name, "manifest");
@@ -168,12 +178,160 @@ test("patching with the same package keeps the manifest usable", () => {
   );
 });
 
+test("raising minSdk rewrites <uses-sdk> and keeps everything else", () => {
+  const patched = patchManifestAxml(fixture, {
+    packageName: "dev.mio.mio_shell",
+    minSdk: 26,
+  });
+  const document = decodeAxml(patched);
+
+  const usesSdk = find(document, "uses-sdk");
+  const minSdk = attribute(usesSdk, "minSdkVersion");
+  assert.equal(minSdk?.resourceId, 0x0101020c);
+  assert.equal(minSdk?.value.type, 0x10);
+  assert.equal(minSdk?.value.data, 26);
+  assert.equal(minSdk?.rawValue, null);
+  // Only minSdkVersion moves: targetSdkVersion and the rest stay as they were.
+  assert.equal(attribute(usesSdk, "targetSdkVersion")?.value.data, 36);
+  assert.equal(text(document.root, "package"), "dev.mio.mio_shell");
+  assert.ok(find(document, "application", "service"));
+
+  // The raised value survives another encode/decode round trip unchanged.
+  assert.deepEqual(shape(decodeAxml(encodeAxml(document)).root), shape(document.root));
+});
+
+test("a minSdk equal to the template's own is accepted unchanged", () => {
+  const document = decodeAxml(
+    patchManifestAxml(fixture, { packageName: "dev.mio.mio_shell", minSdk: 24 }),
+  );
+  assert.equal(attribute(find(document, "uses-sdk"), "minSdkVersion")?.value.data, 24);
+  assert.deepEqual(shape(document.root), shape(decodeAxml(fixture).root));
+});
+
+test("a patch without minSdk keeps the template's minimum", () => {
+  const document = decodeAxml(
+    patchManifestAxml(fixture, { packageName: "dev.example.app" }),
+  );
+  assert.equal(attribute(find(document, "uses-sdk"), "minSdkVersion")?.value.data, 24);
+});
+
+test("refuses to lower minSdk below the template's minimum", () => {
+  assert.throws(
+    () => patchManifestAxml(fixture, { packageName: "dev.mio.mio_shell", minSdk: 23 }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      assert.match(message, /android\.minSdk 23 is lower than the template's minSdkVersion 24/);
+      assert.match(message, /engine/);
+      return true;
+    },
+  );
+});
+
+test("refuses a minSdk that is not a positive integer", () => {
+  assert.throws(
+    () => patchManifestAxml(fixture, { packageName: "dev.mio.mio_shell", minSdk: 24.5 }),
+    /android\.minSdk must be a positive integer/,
+  );
+});
+
+test("a capability plan drops exactly the permissions it names", () => {
+  const patched = decodeAxml(
+    patchManifestAxml(fixture, {
+      packageName: "dev.mio.mio_shell",
+      plan: {
+        permissionsToRemove: [
+          "android.permission.POST_NOTIFICATIONS",
+          "android.permission.READ_MEDIA_IMAGES",
+          "android.permission.READ_MEDIA_VIDEO",
+          "android.permission.FOREGROUND_SERVICE",
+          "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+        ],
+      },
+    }),
+  );
+  const names = permissionNames(patched);
+  for (const removed of [
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.READ_MEDIA_IMAGES",
+    "android.permission.READ_MEDIA_VIDEO",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+  ]) {
+    assert.ok(!names.includes(removed), `${removed} should be gone`);
+  }
+  // The shell itself needs these two, and a capability set never touches them.
+  assert.ok(names.includes("android.permission.INTERNET"));
+  assert.ok(names.includes("dev.mio.mio_shell.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"));
+  assert.ok(names.includes("android.permission.READ_EXTERNAL_STORAGE"));
+
+  // The rest of the manifest is untouched.
+  assert.deepEqual(shape(application(patched)!), shape(application(decodeAxml(fixture))!));
+});
+
+test("a capability plan adds a missing permission exactly once", () => {
+  const patched = decodeAxml(
+    patchManifestAxml(fixture, {
+      packageName: "dev.mio.mio_shell",
+      plan: {
+        permissionsToAdd: ["android.permission.CAMERA", "android.permission.CAMERA"],
+      },
+    }),
+  );
+  const names = permissionNames(patched);
+  assert.equal(names.filter((name) => name === "android.permission.CAMERA").length, 1);
+
+  const added = patched.root.children.find(
+    (child) => text(child, "name") === "android.permission.CAMERA",
+  );
+  // Without the framework resource ID aapt2 would not treat it as a permission.
+  assert.equal(attribute(added, "name")?.resourceId, 0x01010003);
+
+  // Adding something the template already declares keeps the single entry.
+  const withExisting = decodeAxml(
+    patchManifestAxml(fixture, {
+      packageName: "dev.mio.mio_shell",
+      plan: { permissionsToAdd: ["android.permission.INTERNET"] },
+    }),
+  );
+  assert.equal(
+    permissionNames(withExisting).filter((name) => name === "android.permission.INTERNET").length,
+    1,
+  );
+});
+
+test("a capability plan removes the foreground service by simple name", () => {
+  const patched = decodeAxml(
+    patchManifestAxml(fixture, {
+      packageName: "dev.mio.mio_shell",
+      plan: { servicesToRemove: ["MioForegroundService"] },
+    }),
+  );
+  const app = application(patched)!;
+  assert.ok(!app.children.some((child) => child.name === "service"));
+  assert.ok(app.children.some((child) => child.name === "activity"));
+  assert.ok(app.children.some((child) => child.name === "provider"));
+});
+
+test("adding an attribute the resource map does not know is a build error", () => {
+  const stripped = decodeAxml(fixture);
+  stripped.resourceIds.delete("name");
+  const encoded = encodeAxml(stripped);
+
+  assert.throws(
+    () =>
+      patchManifestAxml(encoded, {
+        packageName: "dev.mio.mio_shell",
+        plan: { permissionsToAdd: ["android.permission.CAMERA"] },
+      }),
+    /resource map has no id/,
+  );
+});
+
 /**
  * aapt2 is the reference parser: when the SDK is around, check that it reads
  * our encoding exactly like the original manifest. Skipped elsewhere.
  */
 const aapt2 = findAapt2();
-
 test(
   "aapt2 reads the encoded manifest like the original",
   { skip: aapt2 === undefined ? "aapt2 not found" : false },
@@ -187,6 +345,46 @@ test(
   assert.match(patched, /package="dev\.example\.app"/);
   assert.match(patched, /MioForegroundService" \(Raw: "dev\.mio\.mio_shell\.MioForegroundService"\)/);
 });
+
+test(
+  "aapt2 reads the patched minSdk",
+  { skip: aapt2 === undefined ? "aapt2 not found" : false },
+  async () => {
+    const patched = await dump(
+      aapt2!,
+      patchManifestAxml(fixture, { packageName: "dev.mio.mio_shell", minSdk: 26 }),
+    );
+    // The resource ID is what makes aapt2 (and therefore Android) treat this as
+    // a framework attribute rather than an unrelated string attribute.
+    assert.match(patched, /minSdkVersion\(0x0101020c\)=26/);
+    assert.match(patched, /targetSdkVersion\(0x01010270\)=36/);
+    assert.match(patched, /package="dev\.mio\.mio_shell"/);
+  },
+);
+
+test(
+  "aapt2 reads a manifest patched by a capability plan",
+  { skip: aapt2 === undefined ? "aapt2 not found" : false },
+  async () => {
+    const patched = await dump(
+      aapt2!,
+      patchManifestAxml(fixture, {
+        packageName: "dev.mio.mio_shell",
+        plan: {
+          permissionsToRemove: ["android.permission.POST_NOTIFICATIONS"],
+          permissionsToAdd: ["android.permission.CAMERA"],
+          servicesToRemove: ["MioForegroundService"],
+        },
+      }),
+    );
+    // The resource ID proves aapt2 reads it as a framework attribute; a plain
+    // string attribute would show up without `(0x01010003)`.
+    assert.match(patched, /name\(0x01010003\)="android\.permission\.CAMERA"/);
+    assert.doesNotMatch(patched, /android\.permission\.POST_NOTIFICATIONS/);
+    assert.doesNotMatch(patched, /MioForegroundService/);
+    assert.match(patched, /name\(0x01010003\)="android\.permission\.INTERNET"/);
+  },
+);
 
 async function dump(tool: string, manifest: Buffer): Promise<string> {
   const file = join(tmpdir(), `mio-axml-${process.pid}-${Math.random().toString(36).slice(2)}.zip`);

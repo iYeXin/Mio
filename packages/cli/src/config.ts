@@ -18,6 +18,29 @@ export type StatusBarMode = "visible" | "hidden" | "immersive";
 /** A value that can differ between light and dark. */
 export type Themed<T> = T | { light?: T; dark?: T };
 
+/**
+ * What the app actually needs.
+ *
+ * Declaring this opts into manifest pruning: permissions the template ships that
+ * are neither implied by these entries nor needed by the shell are removed at
+ * build time. Omitting the whole object keeps the template untouched.
+ */
+export interface MioCapabilities {
+  /** System notifications; adds the Android 13+ runtime permission. */
+  notifications?: boolean;
+  media?: {
+    /** Gallery read access; each type adds its per-media permission. */
+    read?: Array<"images" | "video">;
+    /** Writing into the gallery; no permission is needed from API 29 on. */
+    save?: boolean;
+  };
+  /**
+   * Foreground service. `true` uses the template's `dataSync` type; an object
+   * narrows it (`mediaPlayback`, `location`, ...).
+   */
+  foreground?: boolean | { type?: string };
+}
+
 export interface MioConfig {
   app: {
     id: string;
@@ -65,10 +88,19 @@ export interface MioConfig {
   };
   /** Enables WebView devtools. Defaults to on in `mio dev`, off in builds. */
   devtools?: boolean;
+  /** Manifest pruning: declare what the app needs, drop the rest. */
+  capabilities?: MioCapabilities;
   android?: {
     template?: string;
     /** Which prebuilt template to inject into. Default: universal. */
     abi?: AndroidAbi;
+    /**
+     * Minimum Android API level written into the APK's `<uses-sdk>`.
+     *
+     * The template's own minimum is the floor: a lower value is rejected at
+     * build time because the shell ships a precompiled engine that cannot run
+     * on it. Omit to keep the template's value.
+     */
     minSdk?: number;
     pageSize?: 4 | 16;
     /** Allows `foreground.start`, which keeps the process alive in the background. */
@@ -104,6 +136,15 @@ export interface LoadedConfig {
 
 const APP_ID = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 const ANDROID_ABIS: readonly AndroidAbi[] = ["universal", "arm64", "x64"];
+
+/**
+ * Range accepted for `android.minSdk`: API 21 (Android 5.0) through API 36
+ * (Android 16). This only rejects values no Mio template can satisfy; the
+ * template's own minimum is the real floor and is enforced during `injectApk`.
+ */
+const MIN_ANDROID_API = 21;
+const MAX_ANDROID_API = 36;
+
 const SPLASH_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const MAX_SPLASH_BYTES = 12 * 1024 * 1024;
@@ -137,6 +178,7 @@ export async function loadConfig(
   if (config.devtools !== undefined && typeof config.devtools !== "boolean") {
     throw new Error("Invalid devtools: expected a boolean");
   }
+  assertCapabilities(config.capabilities);
   const exe = config.windows?.exe;
   if (exe !== undefined && (exe.includes("/") || exe.includes("\\\\") || !exe.toLowerCase().endsWith(".exe"))) {
     throw new Error(
@@ -148,6 +190,17 @@ export async function loadConfig(
     throw new Error(
       `Invalid android.abi: ${String(abi)} (expected one of ${ANDROID_ABIS.join(", ")})`,
     );
+  }
+  const minSdk = config.android?.minSdk;
+  if (minSdk !== undefined) {
+    if (!Number.isInteger(minSdk) || minSdk < MIN_ANDROID_API || minSdk > MAX_ANDROID_API) {
+      throw new Error(
+        `Invalid android.minSdk: ${JSON.stringify(minSdk)} ` +
+          `(expected an integer from ${MIN_ANDROID_API} to ${MAX_ANDROID_API}, ` +
+          `Android 5.0 through Android 16). The template's own minimum is the real floor, ` +
+          `so a lower value fails at build time.`,
+      );
+    }
   }
   const statusBar = config.android?.statusBar;
   if (statusBar !== undefined && !STATUS_BAR_MODES.includes(statusBar)) {
@@ -217,6 +270,51 @@ export function themedEntries<T>(value: Themed<T> | undefined): Array<ThemedEntr
     if (entry !== undefined) entries.push({ variant, value: entry });
   }
   return entries;
+}
+
+/**
+ * Validates `capabilities`.
+ *
+ * `{}` is meaningful — an app that needs none of the optional capabilities — so
+ * only the shape of the declared values is checked, not their presence.
+ */
+function assertCapabilities(value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("Invalid capabilities: expected an object");
+  }
+  const capabilities = value as MioCapabilities;
+  if (
+    capabilities.notifications !== undefined &&
+    typeof capabilities.notifications !== "boolean"
+  ) {
+    throw new Error("Invalid capabilities.notifications: expected a boolean");
+  }
+  const media = capabilities.media;
+  if (media !== undefined) {
+    if (typeof media !== "object" || media === null || Array.isArray(media)) {
+      throw new Error("Invalid capabilities.media: expected an object");
+    }
+    const read = media.read;
+    if (
+      read !== undefined &&
+      (!Array.isArray(read) || !read.every((entry) => entry === "images" || entry === "video"))
+    ) {
+      throw new Error('Invalid capabilities.media.read: expected "images" and/or "video"');
+    }
+    if (media.save !== undefined && typeof media.save !== "boolean") {
+      throw new Error("Invalid capabilities.media.save: expected a boolean");
+    }
+  }
+  const foreground = capabilities.foreground;
+  if (foreground !== undefined && typeof foreground !== "boolean") {
+    if (typeof foreground !== "object" || foreground === null || Array.isArray(foreground)) {
+      throw new Error("Invalid capabilities.foreground: expected true or { type }");
+    }
+    if (foreground.type !== undefined && typeof foreground.type !== "string") {
+      throw new Error("Invalid capabilities.foreground.type: expected a string");
+    }
+  }
 }
 
 function assertThemedShape(value: unknown, field: string): void {

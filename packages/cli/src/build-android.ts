@@ -4,13 +4,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   buildAppBundle,
+  decodeAxml,
   ensureAndroidTools,
   ensureDebugKeystore,
   injectApk,
+  readZipEntry,
   signApk,
   type AndroidTools,
 } from "@iyexin/mio-android-tools";
 import type { LoadedConfig } from "./config.js";
+import { manifestPlanFor, verifyManifestPlan } from "./capabilities.js";
 import { createAppAsar } from "./asar.js";
 import { resolveAndroidTemplate } from "./templates.js";
 import { ensureWebBuild } from "./web.js";
@@ -72,6 +75,7 @@ export async function buildAndroid(options: BuildAndroidOptions): Promise<BuildA
     const asar = await createAppAsar({ webDir, output: asarPath, config, projectDir });
     const asarHash = createHash("sha256").update(await readFile(asarPath)).digest("hex");
 
+    const plan = manifestPlanFor(config);
     await injectApk({
       templateApk: template.path,
       asar: asarPath,
@@ -82,9 +86,27 @@ export async function buildAndroid(options: BuildAndroidOptions): Promise<BuildA
         versionCode: versionCode(config.app.version),
         versionName: config.app.version,
         appName: config.app.name,
+        // Rewrites <uses-sdk android:minSdkVersion>; the template's own minimum
+        // is the floor, so a lower value fails the build instead of shipping an
+        // engine to devices it cannot run on.
+        minSdk: config.android?.minSdk,
+        // Drops the permissions and components the app did not declare. Absent
+        // `capabilities` leaves the template exactly as it was.
+        plan,
       },
       icon: config.app.icon ? resolve(projectDir, config.app.icon) : undefined,
     });
+
+    // Read the produced manifest back: a template that drifted would make the
+    // plan a silent no-op, and a capability the app declared would be missing
+    // from the APK without any error.
+    if (plan !== undefined) {
+      const patched = await readZipEntry(unsigned, "AndroidManifest.xml");
+      if (patched === null) {
+        throw new Error(`Injected APK has no AndroidManifest.xml: ${unsigned}`);
+      }
+      verifyManifestPlan(decodeAxml(patched), plan);
+    }
 
     if (format === "aab") {
       // Play rejects bundles signed with a throwaway key; the upload key is the

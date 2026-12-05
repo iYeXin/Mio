@@ -58,6 +58,7 @@ export {
   type AxmlNamespace,
   type AxmlValue,
   type ManifestPatch,
+  type ManifestPlan,
 } from "./axml.js";
 
 export {

@@ -71,12 +71,38 @@ foreach ($doc in @(
   Check "$doc exists" { Test-Path $doc }
 }
 
-Check "every api.dart method is documented" {
+# The docs name the public wrapper, not the transport method: `native.*` is
+# documented as `nativeApi.*`, `process.*` as `processApi.*`, `window.*` as
+# `windowApi.*`; every other namespace is already the public object.
+function Get-PublicApiName([string]$method) {
+  $parts = $method.Split('.')
+  if ($parts.Length -ne 2) { return $method }
+  $prefix = switch ($parts[0]) {
+    'native' { 'nativeApi' }
+    'process' { 'processApi' }
+    'window' { 'windowApi' }
+    default { $parts[0] }
+  }
+  return "$prefix.$($parts[1])"
+}
+
+Check "every bridge method is documented" {
   $api = Get-Content "shell/lib/src/api.dart" -Raw
+  $sdk = Get-Content "packages/api/src/index.ts" -Raw
   $docs = Get-Content "docs/api.md" -Raw
-  $methods = [regex]::Matches($api, "case '([a-zA-Z]+\.[a-zA-Z]+)'") | ForEach-Object { $_.Groups[1].Value }
-  $missing = $methods | Where-Object { $docs -notmatch [regex]::Escape($_.Split('.')[1]) }
-  @($missing).Count -eq 0
+  $methods = @()
+  $methods += [regex]::Matches($api, "case '([a-zA-Z]+\.[a-zA-Z]+)'") |
+    ForEach-Object { $_.Groups[1].Value }
+  $methods += [regex]::Matches($sdk, 'invoke\("([a-zA-Z]+\.[a-zA-Z]+)"') |
+    ForEach-Object { $_.Groups[1].Value }
+  $missing = @(
+    $methods | Sort-Object -Unique |
+      Where-Object { $docs -notmatch [regex]::Escape((Get-PublicApiName $_)) }
+  )
+  if ($missing.Count -gt 0) {
+    Write-Host "  undocumented: $($missing -join ', ')" -ForegroundColor Yellow
+  }
+  $missing.Count -eq 0
 }
 
 Check "every error code is documented" {

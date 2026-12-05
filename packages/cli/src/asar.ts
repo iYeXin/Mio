@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { createPackage } from "@electron/asar";
 import { themedEntries, type MioConfig, type Themed } from "./config.js";
+import { foregroundType } from "./capabilities.js";
 import { MIO_API_VERSION, MIO_CLI_VERSION } from "./constants.js";
 
 export interface CreateAsarOptions {
@@ -81,8 +82,14 @@ export async function createAppAsar(options: CreateAsarOptions): Promise<CreateA
     const backgroundColor = options.config.window?.backgroundColor ?? "#0f1115";
     const backgrounds = themedColors(options.config.window?.splashBackground, backgroundColor);
     const splash = await stageSplash(options, stage);
+    const capabilities = options.config.capabilities;
+    // The runtime gate and the manifest plan must agree: declaring the
+    // capability in either place keeps `foreground.start` usable.
+    const foregroundService =
+      options.config.android?.foregroundService === true ||
+      foregroundType(capabilities?.foreground) !== undefined;
     const android = {
-      ...(options.config.android?.foregroundService ? { foregroundService: true } : {}),
+      ...(foregroundService ? { foregroundService: true } : {}),
       ...(options.config.android?.statusBar ? { statusBar: options.config.android.statusBar } : {}),
       ...(options.config.android?.orientation ? { orientation: options.config.android.orientation } : {}),
     };
@@ -119,6 +126,9 @@ export async function createAppAsar(options: CreateAsarOptions): Promise<CreateA
           : {}),
       },
       ...(options.config.devtools !== undefined ? { devtools: options.config.devtools } : {}),
+      // Kept next to the other build facts so the shell can answer
+      // `app.info().features` from what the APK actually declares.
+      ...(capabilities !== undefined ? { capabilities } : {}),
       requires: {
         apiVersion: MIO_API_VERSION,
       },

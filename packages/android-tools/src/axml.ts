@@ -39,6 +39,40 @@ export interface ManifestPatch {
   versionCode?: number;
   versionName?: string;
   appName?: string;
+  /**
+   * Target `<uses-sdk android:minSdkVersion>`.
+   *
+   * Raising it is a rewrite of the existing attribute; lowering it is rejected
+   * because the shell ships a precompiled engine built for the template's own
+   * minimum. Omitted means "leave the template's value alone".
+   */
+  minSdk?: number;
+  /**
+   * Entries to add or drop, usually derived from the app's capability set.
+   *
+   * Applied after rebranding, so names here are final. Every operation is
+   * idempotent: dropping something that is absent is a no-op, adding something
+   * that exists keeps the template's entry untouched.
+   */
+  plan?: ManifestPlan;
+}
+
+/**
+ * Manifest entries a capability set adds or drops.
+ *
+ * Adding an element is only allowed when every attribute it needs already has a
+ * resource-map ID: a new attribute name would encode as ID 0 and aapt2 would
+ * read it as a plain string, silently ignoring it. The template declares the
+ * attributes these plans need, so the guard only fires on a template that was
+ * built without them.
+ */
+export interface ManifestPlan {
+  /** `<uses-permission android:name>` entries to append when missing. */
+  permissionsToAdd?: string[];
+  /** `<uses-permission>` entries to drop. */
+  permissionsToRemove?: string[];
+  /** `<application>` services to drop, by full class name or `.Class` suffix. */
+  servicesToRemove?: string[];
 }
 
 /** A typed attribute value: `data` is a string index for strings, else a number. */
@@ -453,6 +487,9 @@ function encodeStringUtf16(value: string): Buffer {
   return Buffer.concat([head, body, Buffer.from([0, 0])]);
 }
 
+/** Namespace every `android:` attribute carries. */
+const ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android";
+
 function* walk(element: AxmlElement): Generator<AxmlElement> {
   yield element;
   for (const child of element.children) yield* walk(child);
@@ -470,6 +507,143 @@ function attributeString(attribute: AxmlAttribute | undefined): string | undefin
 function setString(attribute: AxmlAttribute, value: string): void {
   attribute.value = { type: TYPE_STRING, data: value };
   attribute.rawValue = value;
+}
+
+/**
+ * Rewrites `<uses-sdk android:minSdkVersion>`.
+ *
+ * The value is written as `TYPE_INT_DEC` with no raw text, the same shape the
+ * template uses for `versionCode`. The element itself is never created: a new
+ * attribute would need a resource-map ID the encoder cannot invent, and aapt2
+ * would silently read it as a plain string attribute.
+ */
+function patchMinSdk(manifest: AxmlElement, minSdk: number): void {
+  if (!Number.isInteger(minSdk) || minSdk < 1) {
+    throw new Error(`android.minSdk must be a positive integer, got ${String(minSdk)}`);
+  }
+
+  const usesSdk = manifest.children.find((child) => child.name === "uses-sdk");
+  if (usesSdk === undefined) {
+    throw new Error(
+      "AndroidManifest.xml has no <uses-sdk> element; this build only rewrites an existing " +
+        "minSdkVersion and cannot add one (the element has no resource-map entry to encode).",
+    );
+  }
+
+  const attribute = findAttribute(usesSdk, "minSdkVersion");
+  if (attribute === undefined) {
+    throw new Error(
+      "AndroidManifest.xml has no <uses-sdk android:minSdkVersion> attribute; " +
+        "this build only rewrites an existing one and cannot add it.",
+    );
+  }
+
+  const current = attribute.value.data;
+  if (typeof current !== "number") {
+    throw new Error(
+      `android:minSdkVersion is not an integer in this template ` +
+        `(attribute type 0x${attribute.value.type.toString(16)}); cannot rewrite it.`,
+    );
+  }
+
+  if (minSdk < current) {
+    throw new Error(
+      `android.minSdk ${minSdk} is lower than the template's minSdkVersion ${current}. ` +
+        `The shell ships a precompiled engine built for the template's minimum, so lowering it ` +
+        `would install the app on devices the engine cannot run on. ` +
+        `Set android.minSdk to ${current} or higher, or build a template with a lower minimum.`,
+    );
+  }
+
+  if (minSdk === current) return;
+
+  attribute.value = { type: TYPE_INT_DEC, data: minSdk };
+  attribute.rawValue = null;
+}
+
+/**
+ * Builds an `android:` attribute for a *new* element.
+ *
+ * The resource-map lookup is not optional: an attribute without an ID is
+ * invisible to aapt2 and to the platform, which would turn "add a permission"
+ * into a silent no-op instead of a build error.
+ */
+function androidAttribute(
+  document: AxmlDocument,
+  element: string,
+  name: string,
+  value: string,
+): AxmlAttribute {
+  const resourceId = document.resourceIds.get(name);
+  if (resourceId === undefined) {
+    throw new Error(
+      `cannot add android:${name} to <${element}>: this template's resource map has no id ` +
+        `for that attribute, so it would be encoded as an untyped string and ignored`,
+    );
+  }
+  return {
+    namespace: ANDROID_NAMESPACE,
+    name,
+    resourceId,
+    rawValue: value,
+    value: { type: TYPE_STRING, data: value },
+  };
+}
+
+function usesPermissionName(element: AxmlElement): string | undefined {
+  if (element.name !== "uses-permission") return undefined;
+  return attributeString(findAttribute(element, "name"));
+}
+
+function addPermission(document: AxmlDocument, manifest: AxmlElement, name: string): void {
+  const exists = manifest.children.some((child) => usesPermissionName(child) === name);
+  if (exists) return;
+  const element: AxmlElement = {
+    namespace: null,
+    name: "uses-permission",
+    line: manifest.line,
+    endLine: manifest.line,
+    attributes: [androidAttribute(document, "uses-permission", "name", name)],
+    children: [],
+  };
+  // Keep the file readable: declarations belong before <application>.
+  const application = manifest.children.findIndex((child) => child.name === "application");
+  manifest.children.splice(application < 0 ? manifest.children.length : application, 0, element);
+}
+
+function removePermissions(manifest: AxmlElement, names: readonly string[]): void {
+  if (names.length === 0) return;
+  const wanted = new Set(names);
+  manifest.children = manifest.children.filter((child) => {
+    const name = usesPermissionName(child);
+    return name === undefined || !wanted.has(name);
+  });
+}
+
+function removeServices(document: AxmlDocument, names: readonly string[]): void {
+  if (names.length === 0) return;
+  const application = document.root.children.find((child) => child.name === "application");
+  if (application === undefined) return;
+  // `.MioForegroundService`, `MioForegroundService` and the fully qualified
+  // class all name the same service, and the manifest may carry either form.
+  const matches = (value: string | undefined, wanted: string): boolean => {
+    if (value === undefined) return false;
+    const simple = wanted.replace(/^\./, "");
+    return value === wanted || value === simple || value.endsWith(`.${simple}`);
+  };
+  application.children = application.children.filter((child) => {
+    if (child.name !== "service") return true;
+    const className = attributeString(findAttribute(child, "name"));
+    return !names.some((name) => matches(className, name));
+  });
+}
+
+function applyManifestPlan(document: AxmlDocument, plan: ManifestPlan): void {
+  const manifest = document.root;
+  removePermissions(manifest, plan.permissionsToRemove ?? []);
+  // Adds run after removals and after rebranding, so the names are used as given.
+  for (const name of plan.permissionsToAdd ?? []) addPermission(document, manifest, name);
+  removeServices(document, plan.servicesToRemove ?? []);
 }
 
 /**
@@ -514,6 +688,10 @@ export function patchManifestAxml(buffer: Buffer, patch: ManifestPatch): Buffer 
   if (patch.versionName !== undefined && versionName !== undefined) {
     setString(versionName, patch.versionName);
   }
+
+  if (patch.minSdk !== undefined) patchMinSdk(manifest, patch.minSdk);
+  if (patch.plan !== undefined) applyManifestPlan(document, patch.plan);
+
   const application = manifest.children.find((child) => child.name === "application");
   const label = application === undefined ? undefined : findAttribute(application, "label");
   if (patch.appName !== undefined && label !== undefined) {
