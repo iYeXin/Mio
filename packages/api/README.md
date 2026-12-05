@@ -14,6 +14,12 @@ console.log(await app.info());
 await fs.writeText("notes/hello.txt", "hello");
 await clipboard.writeText("Hello from the shell");
 
+// Binary I/O uses the standard web types: streams, Range and AbortSignal.
+const res = await fs.open("video/clip.mp4");
+for await (const chunk of res.body!) hash.update(chunk);
+el.src = await fs.url("media/cover.png"); // short-lived URL, no bridge token
+await fs.save("backup.zip", await (await fetch(zipUrl)).blob());
+
 // Native library with a small scalar ABI (Android + Windows).
 const lib = await nativeApi.load("demo");
 const sum = await nativeApi.call(lib.handle, "mio_add", "i32(i32,i32)", [2, 3]);

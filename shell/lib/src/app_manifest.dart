@@ -27,6 +27,7 @@ class AppManifest {
     this.minHeight,
     this.windowTitle,
     this.devTools,
+    this.capabilities,
   });
 
   final String id;
@@ -93,6 +94,45 @@ class AppManifest {
   /// Explicit `devtools` setting; null means "dev mode only".
   final bool? devTools;
 
+  /// Capability graph written by the CLI, or null when the app declared none.
+  ///
+  /// `mio.config.json`'s `capabilities` both prunes the Android manifest and
+  /// lands here, so the shell can answer "is this app allowed to notify" from
+  /// the same source the APK was built with.
+  final Map<String, Object?>? capabilities;
+
+  /// Whether the capability graph explicitly turns [name] on.
+  ///
+  /// No graph means "template defaults": the platform decides. An explicit graph
+  /// is authoritative, so `capabilities: {}` really means "none of them".
+  bool capabilityEnabled(String name) {
+    final graph = capabilities;
+    if (graph == null) return true;
+    return graph[name] == true;
+  }
+
+  /// Whether the app declared gallery *read* access.
+  bool get mediaReadEnabled =>
+      mediaReadIncludes('images') || mediaReadIncludes('video');
+
+  /// Whether `media.read` lists [type] (`images` or `video`).
+  bool mediaReadIncludes(String type) {
+    final graph = capabilities;
+    if (graph == null) return true;
+    final media = graph['media'];
+    if (media is! Map) return false;
+    final read = media['read'];
+    return read is List && read.contains(type);
+  }
+
+  /// Whether the app declared writing into the gallery.
+  bool get mediaSaveEnabled {
+    final graph = capabilities;
+    if (graph == null) return true;
+    final media = graph['media'];
+    return media is Map && media['save'] == true;
+  }
+
   String get title => (windowTitle != null && windowTitle!.trim().isNotEmpty)
       ? windowTitle!.trim()
       : name;
@@ -140,6 +180,7 @@ class AppManifest {
       minHeight: _optionalInt(windowMap['minHeight']),
       windowTitle: windowMap['title'] is String ? windowMap['title'] as String : null,
       devTools: json['devtools'] is bool ? json['devtools'] as bool : null,
+      capabilities: _capabilities(json['capabilities']),
     );
   }
 
@@ -167,6 +208,7 @@ class AppManifest {
         },
         if (requiredApiVersion != null)
           'requires': {'apiVersion': requiredApiVersion},
+        if (capabilities != null) 'capabilities': capabilities,
         if (foregroundService || statusBar != 'visible' || orientation != 'auto')
           'android': {
             if (foregroundService) 'foregroundService': true,
@@ -221,6 +263,12 @@ class AppManifest {
     if (value is int && value > 0) return value;
     if (value is num && value > 0) return value.toInt();
     return fallback;
+  }
+
+  /// Accepts any JSON object; nested values stay as decoded.
+  static Map<String, Object?>? _capabilities(Object? value) {
+    if (value is! Map) return null;
+    return value.map((key, entry) => MapEntry('$key', entry));
   }
 
   static String _normalizeEntry(String entry) {

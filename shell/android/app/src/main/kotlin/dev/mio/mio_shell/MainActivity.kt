@@ -1,9 +1,6 @@
 package dev.mio.mio_shell
 
 import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.UiModeManager
 import android.content.ContentValues
 import android.content.Intent
@@ -15,7 +12,7 @@ import android.net.Uri
 import android.os.Environment
 import android.os.Build
 import android.provider.MediaStore
-import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Base64
 import android.window.OnBackInvokedDispatcher
 import android.view.View
@@ -34,13 +31,17 @@ class MainActivity : FlutterActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var channel: MethodChannel
 
-    private var pendingPick: MethodChannel.Result? = null
-    private var pendingPickDestination: String? = null
-    private var pendingPickMultiple: Boolean = false
-
-    private var pendingNotification: Triple<String, String, Int>? = null
     private var pendingStorage: MethodChannel.Result? = null
     private var pendingStorageType: String = "images"
+
+    /**
+     * Permission requests waiting for the system dialog, in call order.
+     *
+     * Android shows one permission dialog at a time; without a queue a second
+     * request either steals the callback or is silently dropped.
+     */
+    private val permissionQueue = ArrayDeque<Pair<String, MethodChannel.Result>>()
+    private var permissionRequestInFlight = false
 
     private var insetsWatcherInstalled = false
     private var lastReportedBars: Map<String, Any?>? = null
@@ -179,53 +180,43 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
 
-                "notify.send" -> {
-                    val title = call.argument<String>("title") ?: "Mio"
-                    val body = call.argument<String>("body") ?: ""
-                    val id = call.argument<Int>("id") ?: 4001
-                    val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                        PackageManager.PERMISSION_GRANTED
-                    if (needsPermission) {
-                        // Ask, then post from the permission callback. Returning
-                        // immediately keeps the bridge call from waiting on a
-                        // system dialog the user may ignore.
-                        pendingNotification = Triple(title, body, id)
-                        requestPermissions(
-                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                            REQUEST_NOTIFY,
-                        )
-                        result.success(mapOf("id" to id, "requested" to true))
+                // -------------------------------------------------- permissions
+                "permissions.status" -> {
+                    val name = call.argument<String>("name") ?: ""
+                    result.success(mapOf("state" to permissionState(name)))
+                }
+
+                "permissions.request" -> {
+                    val name = call.argument<String>("name")
+                    if (name == null) {
+                        result.error("bad_args", "name is required", null)
+                        return@setMethodCallHandler
+                    }
+                    val state = permissionState(name)
+                    if (state == "granted" || state == "notApplicable") {
+                        // Nothing to ask: answer immediately instead of opening
+                        // a dialog the system would dismiss on its own.
+                        result.success(mapOf("state" to state))
                     } else {
-                        postNotification(title, body, id)
-                        result.success(mapOf("id" to id))
+                        permissionQueue.addLast(name to result)
+                        startNextPermissionRequest()
                     }
                 }
 
-                "media.pickImage" -> {
-                    startImagePicker(call, result, max = 1)
+                "permissions.openSettings" -> {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", packageName, null),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
+                        result.success(null)
+                    } catch (error: Exception) {
+                        result.error("settings_failed", error.message, null)
+                    }
                 }
 
-                "media.pickImages" -> {
-                    startImagePicker(call, result, max = call.argument<Int>("max") ?: 0)
-                }
-
-                "notify.progress" -> {
-                    val id = call.argument<Int>("id") ?: 4002
-                    val title = call.argument<String>("title") ?: "Mio"
-                    val text = call.argument<String>("text") ?: ""
-                    val progress = call.argument<Int>("progress") ?: 0
-                    val max = call.argument<Int>("max") ?: 100
-                    postProgress(id, title, text, progress, max)
-                    result.success(mapOf("id" to id, "progress" to progress))
-                }
-
-                "notify.cancel" -> {
-                    val id = call.argument<Int>("id") ?: 4001
-                    (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(id)
-                    result.success(null)
-                }
-
+                // -------------------------------------------- theme and bars
                 "applyTheme" -> {
                     val theme = call.argument<String>("theme") ?: "system"
                     result.success(mapOf("theme" to theme, "applied" to applyTheme(theme)))
@@ -251,6 +242,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                // ------------------------------------------ foreground service
                 "foreground.start" -> {
                     val title = call.argument<String>("title") ?: "Mio"
                     val text = call.argument<String>("text") ?: "Running"
@@ -274,10 +266,15 @@ class MainActivity : FlutterActivity() {
                     result.success(mapOf("running" to MioForegroundService.isRunning(this)))
                 }
 
-                "storage.status" -> result.success(storageStatus())
+                // ------------------------------------------------------- storage
+                "storage.status" -> {
+                    val type = call.argument<String>("type") ?: "images"
+                    result.success(storageStatus(type))
+                }
 
                 "storage.request" -> requestStorage(call, result)
 
+                // --------------------------------------------------------- media
                 "media.saveImage" -> saveImageToGallery(call, result)
 
                 else -> result.notImplemented()
@@ -579,11 +576,20 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun storageStatus(): Map<String, Any?> {
-        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    /**
+     * Read access for one media type.
+     *
+     * API 33 split the old storage permission into per-type ones; asking for
+     * images when the caller wanted video reported the wrong answer.
+     */
+    private fun storageStatus(type: String): Map<String, Any?> {
+        val permissions = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                arrayOf(
+                    if (type == "video") Manifest.permission.READ_MEDIA_VIDEO
+                    else Manifest.permission.READ_MEDIA_IMAGES,
+                )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         val granted = permissions.all {
             checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
@@ -600,7 +606,7 @@ class MainActivity : FlutterActivity() {
             checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            result.success(storageStatus())
+            result.success(storageStatus(type))
             return
         }
         pendingStorage = result
@@ -608,6 +614,13 @@ class MainActivity : FlutterActivity() {
         requestPermissions(missing.toTypedArray(), REQUEST_STORAGE)
     }
 
+    /**
+     * Copies a sandbox image into the system gallery.
+     *
+     * The MIME type comes from the caller when it knows better (a picker does),
+     * otherwise from the file extension; `DISPLAY_NAME` keeps the source name,
+     * extension included, so the gallery shows the real format.
+     */
     private fun saveImageToGallery(call: MethodCall, result: MethodChannel.Result) {
         val source = call.argument<String>("path")
         if (source == null) {
@@ -616,17 +629,22 @@ class MainActivity : FlutterActivity() {
         }
         val album = (call.argument<String>("album") ?: "Mio")
             .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+        val requestedMime = call.argument<String>("mimeType")
         executor.execute {
+            // A pending MediaStore row is invisible but still owns the file name;
+            // remember it so a failed copy can delete its own orphan.
+            var pending: Uri? = null
             try {
                 val file = File(source)
                 if (!file.exists()) throw IllegalArgumentException("file not found: $source")
+                val mime = resolveMimeType(requestedMime, file)
                 val name = "${System.currentTimeMillis()}-" +
                     file.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                        put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
                         put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$album")
                         put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
@@ -634,78 +652,174 @@ class MainActivity : FlutterActivity() {
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         values,
                     ) ?: throw IllegalStateException("MediaStore refused the insert")
+                    pending = uri
                     contentResolver.openOutputStream(uri)?.use { output ->
                         file.inputStream().use { input -> input.copyTo(output) }
                     } ?: throw IllegalStateException("cannot open $uri")
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    contentResolver.update(uri, values, null, null)
+                    contentResolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                        null,
+                        null,
+                    )
+                    pending = null // published, no longer an orphan candidate
                     runOnUiThread {
                         result.success(
                             mapOf("uri" to uri.toString(), "name" to name, "album" to album),
                         )
                     }
-                } else {
-                    if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                        PackageManager.PERMISSION_GRANTED
-                    ) {
-                        runOnUiThread {
-                            result.error(
-                                "storage_denied",
-                                "WRITE_EXTERNAL_STORAGE is not granted",
-                                null,
-                            )
-                        }
-                        return@execute
-                    }
-                    val directory = File(
-                        Environment.getExternalStoragePublicDirectory(
-                            Environment.DIRECTORY_PICTURES,
-                        ),
-                        album,
-                    )
-                    directory.mkdirs()
-                    val target = File(directory, name)
-                    file.inputStream().use { input ->
-                        target.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), null, null)
+                    return@execute
+                }
+
+                if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
                     runOnUiThread {
-                        result.success(
-                            mapOf(
-                                "uri" to target.toURI().toString(),
-                                "name" to name,
-                                "album" to album,
-                                "path" to target.absolutePath,
-                            ),
+                        result.error(
+                            "storage_denied",
+                            "WRITE_EXTERNAL_STORAGE is not granted",
+                            null,
                         )
                     }
+                    return@execute
+                }
+                val directory = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    album,
+                )
+                directory.mkdirs()
+                val target = File(directory, name)
+                file.inputStream().use { input ->
+                    target.outputStream().use { output -> input.copyTo(output) }
+                }
+                MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), null, null)
+                runOnUiThread {
+                    result.success(
+                        mapOf(
+                            "uri" to target.toURI().toString(),
+                            "name" to name,
+                            "album" to album,
+                            "path" to target.absolutePath,
+                        ),
+                    )
                 }
             } catch (error: Exception) {
+                pending?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
                 runOnUiThread { result.error("save_failed", error.message, null) }
             }
         }
     }
 
-    private fun postNotification(title: String, body: String, id: Int) {
-        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel("mio", "Mio", NotificationManager.IMPORTANCE_DEFAULT),
-            )
+    /** An explicit MIME type wins; otherwise the extension decides. */
+    private fun resolveMimeType(requested: String?, file: File): String {
+        val explicit = requested?.trim().orEmpty()
+        if (explicit.isNotEmpty()) return explicit
+        return when (file.extension.lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "heic", "heif" -> "image/heic"
+            "avif" -> "image/avif"
+            "svg" -> "image/svg+xml"
+            else -> "application/octet-stream"
         }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, "mio")
+    }
+
+    // ------------------------------------------------------------- permissions
+
+    /**
+     * Runtime permissions behind one capability name.
+     *
+     * Version-aware on purpose: the page asks for "video", not for whichever
+     * permission Android happened to require in this release.
+     */
+    private fun permissionNames(name: String): Array<String> = when (name) {
+        "notifications" ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                emptyArray()
+            }
+        "media.images" ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            } else {
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        "media.video" ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                arrayOf(Manifest.permission.READ_MEDIA_VIDEO)
+            } else {
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        // Scoped storage made the write permission unnecessary from API 29.
+        "media.save" ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                emptyArray()
+            } else {
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        else -> emptyArray()
+    }
+
+    private fun permissionGranted(permission: String): Boolean =
+        checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Current state without asking.
+     *
+     * `permanentlyDenied` cannot be read without requesting, so a status check
+     * only ever reports granted/denied; ask to learn the rest.
+     */
+    private fun permissionState(name: String): String {
+        if (name !in PERMISSION_NAMES) return "notApplicable"
+        val permissions = permissionNames(name)
+        if (permissions.isEmpty()) return "granted"
+        return if (permissions.all { permissionGranted(it) }) "granted" else "denied"
+    }
+
+    /**
+     * State right after the dialog closed.
+     *
+     * Android does not expose "don't ask again"; the signal is the system
+     * refusing to show the dialog, which is what
+     * `shouldShowRequestPermissionRationale` reports as false while the
+     * permission is still denied.
+     */
+    private fun permissionStateAfterRequest(name: String): String {
+        val permissions = permissionNames(name)
+        if (permissions.isEmpty()) return "granted"
+        val missing = permissions.filterNot { permissionGranted(it) }
+        if (missing.isEmpty()) return "granted"
+        return if (missing.all { !shouldShowRequestPermissionRationale(it) }) {
+            "permanentlyDenied"
         } else {
-            Notification.Builder(this)
+            "denied"
         }
-        val notification = builder
-            .setContentTitle(title)
-            .setContentText(body)
-            .setSmallIcon(applicationInfo.icon)
-            .setAutoCancel(true)
-            .build()
-        manager.notify(id, notification)
+    }
+
+    private fun startNextPermissionRequest() {
+        if (permissionRequestInFlight) return
+        val head = permissionQueue.firstOrNull() ?: return
+        val missing = permissionNames(head.first).filterNot { permissionGranted(it) }
+        if (missing.isEmpty()) {
+            // Already granted (or nothing to ask): answer without a dialog.
+            permissionQueue.removeFirst()
+            head.second.success(mapOf("state" to permissionState(head.first)))
+            startNextPermissionRequest()
+            return
+        }
+        permissionRequestInFlight = true
+        try {
+            requestPermissions(missing.toTypedArray(), REQUEST_PERMISSION)
+        } catch (error: Exception) {
+            permissionRequestInFlight = false
+            permissionQueue.removeFirst()
+            head.second.success(mapOf("state" to "denied"))
+            startNextPermissionRequest()
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -714,151 +828,22 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_PERMISSION) {
+            permissionRequestInFlight = false
+            val head = permissionQueue.removeFirstOrNull()
+            if (head != null) {
+                head.second.success(mapOf("state" to permissionStateAfterRequest(head.first)))
+                startNextPermissionRequest()
+            }
+            return
+        }
         if (requestCode == REQUEST_STORAGE) {
             val pending = pendingStorage
+            val type = pendingStorageType
             pendingStorage = null
             pendingStorageType = "images"
-            pending?.success(storageStatus())
-            return
+            pending?.success(storageStatus(type))
         }
-        if (requestCode != REQUEST_NOTIFY) return
-        val pending = pendingNotification ?: return
-        pendingNotification = null
-        val granted = grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            postNotification(pending.first, pending.second, pending.third)
-        }
-    }
-
-    private fun startImagePicker(call: MethodCall, result: MethodChannel.Result, max: Int) {
-        val destination = (call.arguments as? Map<*, *>)?.get("destination") as? String
-        if (destination == null) {
-            result.error("bad_args", "destination is required", null)
-            return
-        }
-        if (pendingPick != null) {
-            result.error("pick_busy", "A picker is already open", null)
-            return
-        }
-        pendingPick = result
-        pendingPickDestination = destination
-        pendingPickMultiple = max > 1
-        try {
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                // The system photo picker: no storage permission, multi-select.
-                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                    type = "image/*"
-                    if (max > 1) {
-                        putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, max)
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    }
-                }
-            } else {
-                Intent(Intent.ACTION_PICK).apply {
-                    type = "image/*"
-                    data = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                }
-            }
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            startActivityForResult(intent, REQUEST_PICK_IMAGE)
-        } catch (error: Exception) {
-            pendingPick = null
-            pendingPickDestination = null
-            result.error("pick_failed", error.message, null)
-        }
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQUEST_PICK_IMAGE) return
-        val pending = pendingPick
-        val destination = pendingPickDestination
-        val multiple = pendingPickMultiple
-        pendingPick = null
-        pendingPickDestination = null
-        pendingPickMultiple = false
-        if (pending == null || destination == null) return
-        if (resultCode != RESULT_OK || data == null) {
-            pending.success(if (multiple) emptyList<Any>() else null)
-            return
-        }
-
-        val uris = mutableListOf<Uri>()
-        data.clipData?.let { clip ->
-            for (index in 0 until clip.itemCount) {
-                clip.getItemAt(index)?.uri?.let { uris.add(it) }
-            }
-        }
-        data.data?.let { uris.add(it) }
-
-        executor.execute {
-            try {
-                val picked = uris.map { copyPickedImage(it, destination) }
-                runOnUiThread {
-                    pending.success(if (multiple) picked else picked.firstOrNull())
-                }
-            } catch (error: Exception) {
-                runOnUiThread { pending.error("pick_failed", error.message, null) }
-            }
-        }
-    }
-
-    private fun postProgress(id: Int, title: String, text: String, progress: Int, max: Int) {
-        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    "mio.progress",
-                    "Background progress",
-                    NotificationManager.IMPORTANCE_LOW,
-                ),
-            )
-        }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, "mio.progress")
-        } else {
-            Notification.Builder(this)
-        }
-        manager.notify(
-            id,
-            builder
-                .setContentTitle(title)
-                .setContentText(text)
-                .setSmallIcon(applicationInfo.icon)
-                .setOngoing(true)
-                .setProgress(max, progress, false)
-                .build(),
-        )
-    }
-
-    private fun copyPickedImage(uri: Uri, destination: String): Map<String, Any?> {
-        val directory = File(destination)
-        directory.mkdirs()
-
-        var displayName = "image"
-        var size = 0L
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIndex >= 0) displayName = cursor.getString(nameIndex) ?: displayName
-                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIndex >= 0) size = cursor.getLong(sizeIndex)
-            }
-        }
-
-        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val target = File(directory, System.currentTimeMillis().toString() + "-" + safeName)
-        contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
-        } ?: throw IllegalStateException("Cannot read the selected image")
-
-        return mapOf(
-            "path" to target.absolutePath,
-            "name" to safeName,
-            "mime" to (contentResolver.getType(uri) ?: "image/*"),
-            "size" to target.length(),
-        )
     }
 
     override fun onDestroy() {
@@ -867,8 +852,11 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
-        private const val REQUEST_PICK_IMAGE = 7001
-        private const val REQUEST_NOTIFY = 7002
         private const val REQUEST_STORAGE = 7003
+        private const val REQUEST_PERMISSION = 7004
+
+        /** Names the permission broker accepts; anything else is notApplicable. */
+        private val PERMISSION_NAMES =
+            setOf("notifications", "media.images", "media.video", "media.save")
     }
 }

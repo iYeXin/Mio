@@ -12,6 +12,12 @@
 ./scripts/build-templates.ps1 -Platform android -SkipUniversal
 ```
 
+壳的依赖带了一条 Gradle 配置：`flutter_local_notifications` 需要 core library desugaring，
+所以 `shell/android/app/build.gradle.kts` 里有 `isCoreLibraryDesugaringEnabled` 与
+`coreLibraryDesugaring("com.android.tools:desugar_jdk_libs")`。再加插件时先确认它的
+`compileSdk` 要求不高于模板当前值（36），否则构建会被 `checkDebugAarMetadata` 拦下，
+报 "requires Android SDK version 37 or higher"——升级 compileSdk 之前先确认 CI 能装到对应平台。
+
 脚本做的是：
 
 ```text

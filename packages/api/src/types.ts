@@ -1,6 +1,11 @@
 export interface MioBootstrap {
   port: number;
-  token: string;
+  /**
+   * Bridge token. Only present when the document was served to a request that
+   * already presented it — the shell's `/__mio__/open` handshake sets a cookie
+   * and redirects here, so a plain `GET /` gets the page without it.
+   */
+  token?: string;
   apiVersion: string;
   platform: string;
   app: {

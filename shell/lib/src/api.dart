@@ -6,7 +6,9 @@ import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_manifest.dart';
@@ -16,7 +18,10 @@ import 'errors.dart';
 import 'device_api.dart';
 import 'extras_api.dart';
 import 'http_api.dart';
+import 'mime.dart';
 import 'native_manager.dart';
+import 'notifications.dart';
+import 'permissions.dart';
 import 'platform_actions.dart';
 import 'process_manager.dart';
 import 'window_actions.dart';
@@ -77,6 +82,12 @@ class MioApi with WidgetsBindingObserver {
       platformName: platformName,
       emit: emit,
       resolvePath: _resolvePath,
+    );
+    _permissions = MioPermissions(platformName: platformName, manifest: manifest);
+    _notifications = MioNotifications(
+      platformName: platformName,
+      manifest: manifest,
+      emit: emit,
     );
   }
 
@@ -141,6 +152,8 @@ class MioApi with WidgetsBindingObserver {
   late final MioHttpApi _http;
   late final MioDeviceApi _device;
   late final MioExtrasApi _extras;
+  late final MioPermissions _permissions;
+  late final MioNotifications _notifications;
 
   /// When the shell finished starting; exposed for diagnostics.
   final DateTime _startedAt = DateTime.now().toUtc();
@@ -149,6 +162,14 @@ class MioApi with WidgetsBindingObserver {
 
   void bindEventSink(MioEventSink? sink) {
     _eventSink = sink;
+  }
+
+  /// Mints a blob URL for `<img>` / `<video>`; only the bound server knows the
+  /// origin and the port, so the factory is injected instead of constructed.
+  String Function(String path)? _blobUrlFactory;
+
+  void bindBlobUrlFactory(String Function(String path)? factory) {
+    _blobUrlFactory = factory;
   }
 
   void emit(String name, Object? data) {
@@ -259,6 +280,12 @@ class MioApi with WidgetsBindingObserver {
     if (method.startsWith('native.')) {
       return await _nativeManager.call(method, params);
     }
+    if (method.startsWith('permissions.')) {
+      return await _permissions.call(method, params);
+    }
+    if (method.startsWith('notify.')) {
+      return await _notifications.call(method, params);
+    }
     switch (method) {
       case 'ping':
         return {'pong': true, 'time': DateTime.now().toUtc().toIso8601String()};
@@ -279,13 +306,17 @@ class MioApi with WidgetsBindingObserver {
             'native': _nativeManager.available,
             'process': platformName == 'windows',
             'window': windowActions.supported,
-            'notify': platformName == 'android',
+            // The capability graph is authoritative when the app declared one:
+            // `capabilities: {}` means the APK shipped without the permission,
+            // so advertising `notify` would be a lie.
+            'notify': platformName == 'android' && manifest.capabilityEnabled('notifications'),
             'media': platformName == 'android' || platformName == 'windows',
             'foreground': platformName == 'android' && manifest.foregroundService,
-            'storage': platformName == 'android',
+            'storage': platformName == 'android' && manifest.mediaReadEnabled,
             'tray': platformName == 'windows',
             'share': platformName == 'android' || platformName == 'windows',
           },
+          if (manifest.capabilities != null) 'capabilities': manifest.capabilities,
         };
       case 'app.consumeBack':
         _pendingBack?.complete(true);
@@ -303,7 +334,7 @@ class MioApi with WidgetsBindingObserver {
           'temp': Directory.systemTemp.path,
           // Well-known user folders. Null where the platform has no equivalent;
           // these are outside the sandbox, so fs.* still refuses them.
-          ..._userPaths(),
+          ...await _userPaths(),
         };
       case 'window.fitToWorkArea':
         return await _fitToWorkArea(params);
@@ -420,6 +451,8 @@ class MioApi with WidgetsBindingObserver {
         return await _openDirectory();
       case 'dialog.saveFile':
         return await _saveFile(params);
+      case 'dialog.saveBytes':
+        return await _saveBytes(params);
       case 'dialog.openFiles':
         return await _openFiles(params);
 
@@ -444,6 +477,19 @@ class MioApi with WidgetsBindingObserver {
         return await _copy(params);
       case 'fs.exists':
         return await _exists(params);
+
+      case 'fs.url':
+        // A URL the page can leave in the DOM: short-lived, bound to this path
+        // and free of the bridge token.
+        final factory = _blobUrlFactory;
+        if (factory == null) {
+          throw MioApiException(
+            'UNSUPPORTED',
+            'blob URLs are not available until the local server is bound',
+          );
+        }
+        final blobPath = _resolvePath(_requiredString(params, 'path'));
+        return <String, Object?>{'url': factory(blobPath)};
       case 'clipboard.readText':
         return (await Clipboard.getData(Clipboard.kTextPlain))?.text;
       case 'clipboard.writeText':
@@ -497,6 +543,7 @@ class MioApi with WidgetsBindingObserver {
   Future<void> shutdown() async {
     WidgetsBinding.instance.removeObserver(this);
     bindEventSink(null);
+    bindBlobUrlFactory(null);
     await _nativeManager.close();
     await _processManager.killAll();
     await _http.dispose();
@@ -550,6 +597,17 @@ class MioApi with WidgetsBindingObserver {
     return extensions.map((value) => value.replaceFirst('.', '')).toList();
   }
 
+  MioApiException _dialogFailure(Object error) {
+    if (error is PlatformException) {
+      return MioApiException(
+        'DIALOG_FAILED',
+        error.message ?? 'The system dialog failed',
+        {'code': error.code},
+      );
+    }
+    return MioApiException('DIALOG_FAILED', '$error');
+  }
+
   Future<Object?> _openFile(Map<String, dynamic> params) async {
     final extensions = _allowedExtensions(_optionalStringList(params, 'extensions'));
     try {
@@ -561,11 +619,8 @@ class MioApi with WidgetsBindingObserver {
       final target = await _copyPickedFile(file, _importsDir);
       _grantPath(target.path);
       return p.relative(target.path, from: _fsRoot.path).replaceAll('\\', '/');
-    } on PlatformException catch (error) {
-      throw MioApiException(
-        'DIALOG_FAILED',
-        error.message ?? 'Could not open the file picker',
-      );
+    } on Object catch (error) {
+      throw _dialogFailure(error);
     }
   }
 
@@ -585,25 +640,102 @@ class MioApi with WidgetsBindingObserver {
         );
       }
       return paths;
-    } on PlatformException catch (error) {
-      throw MioApiException(
-        'DIALOG_FAILED',
-        error.message ?? 'Could not open the file picker',
-      );
+    } on Object catch (error) {
+      throw _dialogFailure(error);
     }
   }
 
+  /// Save dialog that hands back a path to write later.
+  ///
+  /// Desktop only: Android's Storage Access Framework never gives out a path,
+  /// only a URI you must write through immediately. Pretending a path exists is
+  /// what made this throw `UnimplementedError` on Android; `saveBytes` is the
+  /// API there.
   Future<Object?> _saveFile(Map<String, dynamic> params) async {
+    if (platformName == 'android') {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'dialog.saveFile needs a writable path, which Android does not give out; '
+            'use dialog.saveBytes',
+      );
+    }
     final suggestedName = _optionalString(params, 'suggestedName');
-    final location = await getSaveLocation(suggestedName: suggestedName);
-    if (location != null) _grantPath(location.path);
-    return location?.path;
+    try {
+      final location = await getSaveLocation(suggestedName: suggestedName);
+      if (location == null) return null;
+      _grantPath(location.path);
+      return location.path;
+    } on Object catch (error) {
+      throw _dialogFailure(error);
+    }
   }
 
+  /// Largest payload `dialog.saveBytes` accepts over the bridge.
+  ///
+  /// The bytes travel as base64 inside one JSON-RPC message, so the limit is
+  /// about memory and the 30 s call timeout, not about the picker. Bigger files
+  /// belong in the sandbox (`fs.save`) and reach the user through `share.file`.
+  static const int _maxSaveBytes = 32 * 1024 * 1024;
+
+  /// Save dialog that writes the bytes itself.
+  ///
+  /// The Android-compatible shape: SAF (through `file_picker`) writes into the
+  /// location the user picked. Resolves to true when saved, false when the user
+  /// cancelled.
+  Future<Object?> _saveBytes(Map<String, dynamic> params) async {
+    final name = _optionalString(params, 'suggestedName') ?? 'mio-export';
+    final encoded = params['data'];
+    if (encoded is! String || encoded.isEmpty) {
+      throw MioApiException('BAD_REQUEST', 'Missing base64 data');
+    }
+    final Uint8List bytes;
+    try {
+      bytes = base64Decode(encoded);
+    } on FormatException {
+      throw MioApiException('BAD_REQUEST', 'data is not valid base64');
+    }
+    if (bytes.length > _maxSaveBytes) {
+      throw MioApiException(
+        'BAD_REQUEST',
+        'dialog.saveBytes accepts at most 32 MB; use fs.save + share.file for larger files',
+        {'bytes': bytes.length},
+      );
+    }
+    final mimeType = _optionalString(params, 'mimeType') ?? mimeForPath(name);
+    try {
+      final saved = await FilePicker.saveFile(
+        fileName: name,
+        bytes: bytes,
+        mimeType: mimeType,
+      );
+      if (saved == null) return false;
+      // A file:// result is a real path the app can keep using; a content://
+      // result is only good for the write that just happened.
+      if (saved.scheme == 'file') _grantPath(saved.toFilePath());
+      return true;
+    } on Object catch (error) {
+      throw _dialogFailure(error);
+    }
+  }
+
+  /// Directory picker.
+  ///
+  /// Desktop only: Android answers with a `content://` tree URI that no `fs.*`
+  /// method can consume, so returning it would be a trap.
   Future<Object?> _openDirectory() async {
-    final path = await getDirectoryPath();
-    if (path != null) _grantPath(path);
-    return path;
+    if (platformName == 'android') {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'directory picking is not available on Android; pick files with dialog.openFile',
+      );
+    }
+    try {
+      final path = await getDirectoryPath();
+      if (path != null) _grantPath(path);
+      return path;
+    } on Object catch (error) {
+      throw _dialogFailure(error);
+    }
   }
 
   /// Copies a file or directory inside the sandbox.
@@ -627,7 +759,7 @@ class MioApi with WidgetsBindingObserver {
         return null;
       }
       await target.parent.create(recursive: true);
-      final temporary = File('${target.path}.part');
+      final temporary = partFileFor(target);
       try {
         await File(from).openRead().pipe(temporary.openWrite());
         if (await target.exists()) await target.delete();
@@ -717,6 +849,9 @@ class MioApi with WidgetsBindingObserver {
     final path = _resolvePath(_requiredString(params, 'path'));
     try {
       return await File(path).readAsString();
+    } on PathNotFoundException catch (error) {
+      // Same condition, same code as fs.list / fs.open / fs.copy.
+      throw MioApiException('FS_NOT_FOUND', 'File not found', {'path': error.path});
     } on FileSystemException catch (error) {
       throw MioApiException('FS_ERROR', error.message, {'path': error.path});
     }
@@ -982,6 +1117,8 @@ class MioApi with WidgetsBindingObserver {
     try {
       await File(from).rename(to);
       return null;
+    } on PathNotFoundException catch (error) {
+      throw MioApiException('FS_NOT_FOUND', 'Source not found', {'path': error.path});
     } on FileSystemException catch (error) {
       throw MioApiException('FS_ERROR', error.message, {'path': error.path});
     }
@@ -994,7 +1131,7 @@ class MioApi with WidgetsBindingObserver {
   }
 
   /// Common user directories; `null` means the platform has no such folder.
-  Map<String, Object?> _userPaths() {
+  Future<Map<String, Object?>> _userPaths() async {
     if (platformName == 'windows') {
       final home = Platform.environment['USERPROFILE'];
       if (home == null || home.isEmpty) {
@@ -1012,17 +1149,20 @@ class MioApi with WidgetsBindingObserver {
       };
     }
     if (platformName == 'android') {
-      // Android has no user home; expose the app's external directory instead.
-      final external = _androidExternalDir;
-      return <String, Object?>{'external': external};
+      // Android has no user home; expose the app's own external directory.
+      // `Platform.environment['EXTERNAL_STORAGE']` is not exported to every app
+      // process, so ask the framework instead of guessing the path from /storage.
+      try {
+        final external = await getExternalStorageDirectory();
+        if (external != null) {
+          return <String, Object?>{'external': external.path};
+        }
+      } on Object {
+        // A host without the plugin simply has no external directory.
+      }
+      return const <String, Object?>{};
     }
     return const <String, Object?>{};
-  }
-
-  String? get _androidExternalDir {
-    final base = Platform.environment['EXTERNAL_STORAGE'];
-    if (base == null || base.isEmpty) return null;
-    return p.join(base, 'Android', 'data', manifest.id, 'files');
   }
 
   String _entityTypeName(FileSystemEntityType type) {
@@ -1046,17 +1186,43 @@ class MioApi with WidgetsBindingObserver {
   ///
   /// Windows only: Android would need a `content://` provider plus a chooser,
   /// which Mio does not ship, so pretending it works there would be a lie.
+  /// Opens a file from the app sandbox with the system's default application.
+  ///
+  /// Android needs a `content://` URI and a grant, which the `open_filex`
+  /// plugin provides — its FileProvider already covers the app's private
+  /// `files/` directory. Windows hands the path to the shell.
   Future<Object?> _openPath(Map<String, dynamic> params) async {
-    if (platformName != 'windows') {
-      throw MioApiException(
-        'UNSUPPORTED',
-        'shell.openPath is only available on Windows (running on $platformName)',
-      );
-    }
     final path = _resolvePath(_requiredString(params, 'path'));
     final type = await FileSystemEntity.type(path);
     if (type == FileSystemEntityType.notFound) {
       throw MioApiException('FS_NOT_FOUND', 'File not found', {'path': path});
+    }
+    if (platformName == 'android') {
+      try {
+        final result = await OpenFilex.open(path);
+        if (result.type != ResultType.done) {
+          throw MioApiException(
+            'SHELL_ERROR',
+            result.message.isEmpty ? 'Could not open the file' : result.message,
+            {'path': path},
+          );
+        }
+      } on MioApiException {
+        rethrow;
+      } on Object catch (error) {
+        throw MioApiException(
+          'SHELL_ERROR',
+          'Could not open the file: $error',
+          {'path': path},
+        );
+      }
+      return null;
+    }
+    if (platformName != 'windows') {
+      throw MioApiException(
+        'UNSUPPORTED',
+        'shell.openPath is not available on $platformName',
+      );
     }
     final launched = await launchUrl(
       Uri.file(path),

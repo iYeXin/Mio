@@ -187,7 +187,7 @@ class _WebViewPageState extends State<_WebViewPage> with WidgetsBindingObserver 
     if (await widget.runtime.api.requestBack(canGoBack: canGoBack)) return true;
 
     final current = await controller.currentUrl();
-    final entry = widget.runtime.webUrl;
+    final entry = widget.runtime.entryUrl;
     if (canGoBack && current != null && !_sameEntry(current, entry)) {
       await controller.goBack();
       return true;

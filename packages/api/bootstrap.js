@@ -5,11 +5,39 @@
  * The runtime injects window.__MIO_BOOT__ before it; dev mode reads the same
  * values from the page query string. It is the only implementation of the
  * WebSocket/JSON-RPC transport.
+ *
+ * The token is not part of a document that an unauthenticated request can read:
+ * the shell loads /__mio__/open first, which sets the __mio_token cookie and
+ * redirects to the page. A shell old enough to inject the token into
+ * __MIO_BOOT__ directly still works, because that value is used first.
  */
 (function () {
   "use strict";
 
   if (window.Mio && window.Mio.__mio) return;
+
+  function readCookie(name) {
+    var parts = (document.cookie || "").split(";");
+    for (var i = 0; i < parts.length; i += 1) {
+      var part = parts[i].trim();
+      var equals = part.indexOf("=");
+      if (equals <= 0 || part.slice(0, equals) !== name) continue;
+      var value = part.slice(equals + 1);
+      try {
+        return decodeURIComponent(value);
+      } catch (error) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  /** Boot token first (dev query, older shells), then the handshake cookie. */
+  function resolveToken(source) {
+    if (source && source.token) return source.token;
+    var cookie = readCookie("__mio_token");
+    return cookie && cookie.length > 0 ? cookie : null;
+  }
 
   function readBoot() {
     if (window.__MIO_BOOT__) return window.__MIO_BOOT__;
@@ -17,10 +45,10 @@
       var params = new URLSearchParams(window.location.search);
       var port = params.get("__mio_port");
       var token = params.get("__mio_token");
-      if (!port || !token) return null;
+      if (!port) return null;
       return {
         port: Number(port),
-        token: token,
+        token: token || undefined,
         platform: params.get("__mio_platform") || "web",
         apiVersion: "1.0.0",
         theme: params.get("__mio_theme") || undefined,
@@ -36,8 +64,16 @@
   }
 
   var boot = readBoot();
-  if (!boot || !boot.port || !boot.token) {
+  if (!boot || !boot.port) {
     console.error("[Mio] bootstrap data is missing; the bridge was not started");
+    return;
+  }
+
+  var token = resolveToken(boot);
+  if (!token) {
+    console.error(
+      "[Mio] the bridge token is missing; load the app through the shell so the handshake can set it",
+    );
     return;
   }
 
@@ -96,7 +132,7 @@
       "ws://127.0.0.1:" +
       boot.port +
       "/__mio__/rpc?token=" +
-      encodeURIComponent(boot.token)
+      encodeURIComponent(token)
     );
   }
 
@@ -248,7 +284,7 @@
       "http://127.0.0.1:" +
       boot.port +
       "/__mio__/blob?token=" +
-      encodeURIComponent(boot.token) +
+      encodeURIComponent(token) +
       "&path=" +
       encodeURIComponent(path)
     );

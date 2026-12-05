@@ -11,9 +11,9 @@ void main() {
   late Directory dataDir;
   MioApi? active;
 
-  MioApi createApi(String platformName) {
+  MioApi createApi(String platformName, {AppManifest? manifest}) {
     return active = MioApi(
-      manifest: AppManifest.fallback,
+      manifest: manifest ?? AppManifest.fallback,
       dataDir: dataDir,
       platformName: platformName,
       windowActions: const UnsupportedWindowActions(),
@@ -58,6 +58,77 @@ void main() {
     expect(features['native'], isFalse);
   });
 
+  test('app.info keeps the template defaults when no capability graph is declared', () async {
+    final api = createApi('android');
+    final info = await api.call('app.info', <String, dynamic>{}) as Map<String, dynamic>;
+    final features = info['features'] as Map<String, dynamic>;
+
+    expect(features['notify'], isTrue);
+    expect(features['storage'], isTrue);
+    expect(info.containsKey('capabilities'), isFalse);
+  });
+
+  test('an empty capability graph turns the permission-backed features off', () async {
+    final api = createApi(
+      'android',
+      manifest: const AppManifest(
+        id: 'dev.mio.caps',
+        name: 'Caps',
+        version: '1.0.0',
+        entry: 'index.html',
+        capabilities: <String, Object?>{},
+      ),
+    );
+    final info = await api.call('app.info', <String, dynamic>{}) as Map<String, dynamic>;
+    final features = info['features'] as Map<String, dynamic>;
+
+    // `{}` means the APK was built without those permissions, so advertising
+    // them would make the page call APIs that cannot work.
+    expect(features['notify'], isFalse);
+    expect(features['storage'], isFalse);
+    expect(info['capabilities'], isEmpty);
+  });
+
+  test('declaring one capability leaves the others off', () async {
+    final api = createApi(
+      'android',
+      manifest: const AppManifest(
+        id: 'dev.mio.caps',
+        name: 'Caps',
+        version: '1.0.0',
+        entry: 'index.html',
+        capabilities: <String, Object?>{'notifications': true},
+      ),
+    );
+    final info = await api.call('app.info', <String, dynamic>{}) as Map<String, dynamic>;
+    final features = info['features'] as Map<String, dynamic>;
+
+    expect(features['notify'], isTrue);
+    expect(features['storage'], isFalse);
+  });
+
+  test('media read is what makes storage report available', () async {
+    final api = createApi(
+      'android',
+      manifest: const AppManifest(
+        id: 'dev.mio.caps',
+        name: 'Caps',
+        version: '1.0.0',
+        entry: 'index.html',
+        capabilities: <String, Object?>{
+          'media': <String, Object?>{
+            'read': <String>['images'],
+          },
+        },
+      ),
+    );
+    final info = await api.call('app.info', <String, dynamic>{}) as Map<String, dynamic>;
+    final features = info['features'] as Map<String, dynamic>;
+
+    expect(features['storage'], isTrue);
+    expect(features['notify'], isFalse);
+  });
+
   test('platform.info reports the ABI', () async {
     final api = createApi('android');
     final info = await api.call('platform.info', <String, dynamic>{}) as Map<String, dynamic>;
@@ -79,18 +150,23 @@ void main() {
     expect(paths['temp'], isNotEmpty);
   });
 
-  test('shell.openPath is rejected on Android', () async {
+  test('shell.openPath reports a missing file on Android', () async {
     final api = createApi('android');
 
     await expectLater(
       api.call('shell.openPath', <String, dynamic>{'path': 'notes.txt'}),
-      throwsA(
-        isA<MioApiException>()
-            .having((error) => error.code, 'code', 'UNSUPPORTED')
-            .having((error) => error.message, 'message', contains('Windows')),
-      ),
+      throwsA(isA<MioApiException>().having((error) => error.code, 'code', 'FS_NOT_FOUND')),
     );
-  }, skip: Platform.isWindows ? false : 'Windows only');
+  });
+
+  test('shell.openPath refuses to escape the sandbox on Android', () async {
+    final api = createApi('android');
+
+    await expectLater(
+      api.call('shell.openPath', <String, dynamic>{'path': '../outside.txt'}),
+      throwsA(isA<MioApiException>().having((error) => error.code, 'code', 'FS_FORBIDDEN')),
+    );
+  });
 
   test('shell.openPath reports a missing file', () async {
     final api = createApi('windows');

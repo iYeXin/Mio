@@ -61,6 +61,38 @@ void main() {
     );
   });
 
+  test('fs.readText reports a missing file as FS_NOT_FOUND', () async {
+    final api = createApi();
+    await expectLater(
+      api.call('fs.readText', {'path': 'missing.txt'}),
+      throwsA(isA<MioApiException>().having((e) => e.code, 'code', 'FS_NOT_FOUND')),
+    );
+  });
+
+  test('fs.rename reports a missing source as FS_NOT_FOUND', () async {
+    final api = createApi();
+    await expectLater(
+      api.call('fs.rename', {'from': 'missing.txt', 'to': 'renamed.txt'}),
+      throwsA(isA<MioApiException>().having((e) => e.code, 'code', 'FS_NOT_FOUND')),
+    );
+  });
+
+  test('every fs failure about a missing path uses FS_NOT_FOUND', () async {
+    final api = createApi();
+    for (final call in <MapEntry<String, Map<String, dynamic>>>[
+      const MapEntry('fs.readText', {'path': 'nope.txt'}),
+      const MapEntry('fs.list', {'path': 'nope'}),
+      const MapEntry('fs.copy', {'from': 'nope.txt', 'to': 'x.txt'}),
+      const MapEntry('fs.rename', {'from': 'nope.txt', 'to': 'x.txt'}),
+    ]) {
+      await expectLater(
+        api.call(call.key, call.value),
+        throwsA(isA<MioApiException>().having((e) => e.code, 'code', 'FS_NOT_FOUND')),
+        reason: call.key,
+      );
+    }
+  });
+
   test('fs.copy refuses to copy a directory into itself', () async {
     final api = createApi();
     await api.call('fs.mkdir', {'path': 'folder'});

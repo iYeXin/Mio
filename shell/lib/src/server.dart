@@ -8,6 +8,7 @@ import 'api.dart';
 import 'app_manifest.dart';
 import 'asar.dart';
 import 'atomic_file.dart';
+import 'blob_ticket.dart';
 import 'http_range.dart';
 import 'origin.dart';
 
@@ -37,6 +38,42 @@ class MioServer {
   bool get isRunning => _server != null;
 
   String get url => 'http://$host:$port/';
+
+  /// First URL the WebView loads.
+  ///
+  /// The bridge token must not be readable by anything else on the machine, and
+  /// the origin port is derived from the application id, so it is guessable.
+  /// This route trades the token for a cookie once and then redirects to `/`:
+  /// the page URL stays clean, and the token is only written into a document
+  /// whose request already presented it.
+  String get openUrl => Uri(
+        scheme: 'http',
+        host: host,
+        port: port,
+        path: '/__mio__/open',
+        queryParameters: <String, String>{'__mio_token': token},
+      ).toString();
+
+  /// Cookie that carries the token between the handshake and the page.
+  static const String _cookieName = '__mio_token';
+
+  /// Capability URLs handed to the DOM, keyed by one sandbox path each.
+  final MioBlobTickets _tickets = MioBlobTickets();
+
+  /// URL for `<img>`, `<video>` and `<a download>`.
+  ///
+  /// Bound to [absolutePath], valid for a few minutes and free of the bridge
+  /// token: a URL in the DOM is readable by anything that can read the page.
+  String blobTicketUrl(String absolutePath) {
+    final ticket = _tickets.mint(absolutePath);
+    return Uri(
+      scheme: 'http',
+      host: host,
+      port: port,
+      path: '/__mio__/blob',
+      queryParameters: <String, String>{'ticket': ticket},
+    ).toString();
+  }
 
   /// Stable per-app origin (see origin.dart).
   OriginTarget originTarget() => originTargetFor(manifest.id);
@@ -72,6 +109,7 @@ class MioServer {
       _devOrigin = Uri.parse(devUrl!).origin;
     }
     api.bindEventSink(_broadcast);
+    api.bindBlobUrlFactory(blobTicketUrl);
     _subscription = _server!.listen(
       _handleRequest,
       onError: (Object error, StackTrace stack) {
@@ -103,6 +141,7 @@ class MioServer {
     await _server?.close(force: true);
     _server = null;
     api.bindEventSink(null);
+    api.bindBlobUrlFactory(null);
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
@@ -110,6 +149,10 @@ class MioServer {
       final path = request.uri.path;
       if (path == '/__mio__/rpc') {
         await _handleWebSocket(request);
+        return;
+      }
+      if (path == '/__mio__/open') {
+        await _handleOpen(request);
         return;
       }
       if (path == '/__mio__/health') {
@@ -195,8 +238,16 @@ class MioServer {
     final contentType = _contentType(path);
     final isHtml = contentType.mimeType == 'text/html';
     if (isHtml) {
+      // Only a caller that already presented the token gets it back in the
+      // document. Anything else fetching `/` sees the page without the bridge
+      // secret, so a guessable port is not enough to reach the bridge.
       bytes = Uint8List.fromList(
-        utf8.encode(_injectBootstrap(utf8.decode(bytes, allowMalformed: true))),
+        utf8.encode(
+          _injectBootstrap(
+            utf8.decode(bytes, allowMalformed: true),
+            withToken: _isAuthorized(request),
+          ),
+        ),
       );
     }
 
@@ -227,9 +278,12 @@ class MioServer {
   //
   //   GET|HEAD /__mio__/blob?token=..&path=..   read a file (Range supported)
   //   POST|PUT /__mio__/blob?token=..&path=..   write a file from the body
+  //   GET|HEAD /__mio__/blob?ticket=..          read one file, no token needed
   //
   // The token is the same per-launch secret the WebSocket uses, and paths go
-  // through the same validator as the fs.* JSON methods.
+  // through the same validator as the fs.* JSON methods. A ticket is a
+  // capability minted by `fs.url()` for URLs the page hands to the DOM; it
+  // names its file and ignores any `path` parameter.
 
   Future<void> _handleBlob(HttpRequest request) async {
     final origin = request.headers.value('origin');
@@ -245,29 +299,48 @@ class MioServer {
       return;
     }
 
-    final token = request.uri.queryParameters['token'];
-    if (token == null || !_constantTimeEquals(token, _token ?? '')) {
-      request.response.statusCode = HttpStatus.forbidden;
-      await request.response.close();
-      return;
-    }
-
-    final requested = request.uri.queryParameters['path'];
-    if (requested == null || requested.isEmpty) {
-      request.response.statusCode = HttpStatus.badRequest;
-      request.response.write('Missing path');
-      await request.response.close();
-      return;
-    }
-
     final String resolved;
-    try {
-      resolved = api.resolveDataPath(requested);
-    } on MioApiException catch (error) {
-      request.response.statusCode = HttpStatus.forbidden;
-      request.response.write(error.message);
-      await request.response.close();
-      return;
+    final ticket = request.uri.queryParameters['ticket'];
+    if (ticket != null) {
+      // Ignoring `path` here is the point: a leaked URL cannot be widened to
+      // another file, and the ticket expires on its own.
+      final bound = _tickets.redeem(ticket);
+      if (bound == null) {
+        await _forbidden(request);
+        return;
+      }
+      resolved = bound;
+      // A ticket is a read capability: it exists so a URL can sit in `<img src>`
+      // or a download link, and must never be able to rewrite the file.
+      if (request.method != 'GET' && request.method != 'HEAD') {
+        request.response.statusCode = HttpStatus.methodNotAllowed;
+        await request.response.close();
+        return;
+      }
+    } else {
+      final token = request.uri.queryParameters['token'];
+      if (token == null || !_constantTimeEquals(token, _token ?? '')) {
+        request.response.statusCode = HttpStatus.forbidden;
+        await request.response.close();
+        return;
+      }
+
+      final requested = request.uri.queryParameters['path'];
+      if (requested == null || requested.isEmpty) {
+        request.response.statusCode = HttpStatus.badRequest;
+        request.response.write('Missing path');
+        await request.response.close();
+        return;
+      }
+
+      try {
+        resolved = api.resolveDataPath(requested);
+      } on MioApiException catch (error) {
+        request.response.statusCode = HttpStatus.forbidden;
+        request.response.write(error.message);
+        await request.response.close();
+        return;
+      }
     }
 
     if (request.method == 'GET' || request.method == 'HEAD') {
@@ -298,10 +371,23 @@ class MioServer {
     _applyCors(request, origin);
     response.headers.set('Accept-Ranges', 'bytes');
     response.headers.set('Cache-Control', 'no-store');
-    response.headers.contentType = ContentType.binary;
+    // The real type, not `application/octet-stream`: `<img>` and especially
+    // `<video>` refuse to play a file the shell labels as opaque bytes.
+    response.headers.contentType = _contentType(filePath);
 
-    final range = parseByteRange(request.headers.value('range'), length);
+    final rangeHeader = request.headers.value('range');
+    final range = parseByteRange(rangeHeader, length);
     if (range == null) {
+      final bytesUnit = rangeHeader != null &&
+          rangeHeader.trimLeft().toLowerCase().startsWith('bytes=');
+      if (bytesUnit) {
+        // A byte range that names no byte: RFC 9110 wants 416, so the page can
+        // tell "nothing there" from "here is the whole file".
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        response.headers.set('Content-Range', 'bytes */$length');
+        await response.close();
+        return;
+      }
       response.statusCode = HttpStatus.ok;
       response.contentLength = length;
       if (request.method == 'HEAD' || length == 0) {
@@ -343,6 +429,58 @@ class MioServer {
 
     request.response.statusCode = HttpStatus.noContent;
     _applyCors(request, origin);
+    await request.response.close();
+  }
+
+  /// Issues the bridge cookie and hands the WebView on to the page.
+  ///
+  /// The cookie is deliberately not `HttpOnly`: `bootstrap.js` reads the token
+  /// from the cookie jar when the document carries no boot token of its own —
+  /// which is exactly what happens for an app built against a shell from before
+  /// this handshake existed.
+  Future<void> _handleOpen(HttpRequest request) async {
+    final presented = request.uri.queryParameters['__mio_token'];
+    if (presented == null || !_constantTimeEquals(presented, _token ?? '')) {
+      await _forbidden(request);
+      return;
+    }
+    request.response.headers.add(
+      HttpHeaders.setCookieHeader,
+      '$_cookieName=$presented; Path=/; SameSite=Strict; Max-Age=31536000',
+    );
+    request.response.statusCode = HttpStatus.found;
+    request.response.headers.set(HttpHeaders.locationHeader, '/');
+    await request.response.close();
+  }
+
+  /// Whether this request already knows the per-launch token.
+  bool _isAuthorized(HttpRequest request) {
+    final presented = _presentedToken(request);
+    return presented != null && _constantTimeEquals(presented, _token ?? '');
+  }
+
+  /// Token from the query string (dev transport, blob URLs) or from the cookie
+  /// the handshake set.
+  String? _presentedToken(HttpRequest request) {
+    final query = request.uri.queryParameters;
+    final fromQuery = query['token'] ?? query['__mio_token'];
+    if (fromQuery != null && fromQuery.isNotEmpty) return fromQuery;
+    try {
+      for (final cookie in request.cookies) {
+        if (cookie.name == _cookieName && cookie.value.isNotEmpty) {
+          return cookie.value;
+        }
+      }
+    } on Object {
+      // A malformed Cookie header is not a credential.
+    }
+    return null;
+  }
+
+  Future<void> _forbidden(HttpRequest request) async {
+    request.response.statusCode = HttpStatus.forbidden;
+    request.response.headers.contentType = ContentType.text;
+    request.response.write('Forbidden');
     await request.response.close();
   }
 
@@ -506,11 +644,11 @@ class MioServer {
     }
   }
 
-  String _injectBootstrap(String html) {
+  String _injectBootstrap(String html, {required bool withToken}) {
     if (html.contains('__MIO_BOOT__')) return html;
     final boot = jsonEncode({
       'port': port,
-      'token': token,
+      if (withToken) 'token': token,
       'apiVersion': mioApiVersion,
       'platform': api.platformName,
       'theme': api.resolvedTheme,

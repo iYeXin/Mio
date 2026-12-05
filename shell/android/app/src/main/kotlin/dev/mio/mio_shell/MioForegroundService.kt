@@ -1,5 +1,6 @@
 package dev.mio.mio_shell
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -53,8 +54,22 @@ class MioForegroundService : Service() {
             context.stopService(Intent(context, MioForegroundService::class.java))
         }
 
+        /**
+         * Whether the service is really running.
+         *
+         * The static flag only tracks this process: after a kill/restart it can
+         * disagree with the system. `getRunningServices` answers for real, but it
+         * may return an empty list (or miss a service started moments ago), so the
+         * flag is the fallback rather than the source of truth.
+         */
+        @Suppress("DEPRECATION")
         fun isRunning(context: Context): Boolean {
-            return running
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val services = manager?.getRunningServices(Int.MAX_VALUE).orEmpty()
+            if (services.isEmpty()) return running
+            return services.any { info ->
+                info.service.className == MioForegroundService::class.java.name
+            }
         }
 
         @Volatile
@@ -89,7 +104,7 @@ class MioForegroundService : Service() {
             return builder
                 .setContentTitle(title)
                 .setContentText(text)
-                .setSmallIcon(context.applicationInfo.icon)
+                .setSmallIcon(R.drawable.ic_mio_notification)
                 .setOngoing(true)
                 .apply { if (pending != null) setContentIntent(pending) }
                 .build()

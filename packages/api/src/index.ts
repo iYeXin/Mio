@@ -3,6 +3,15 @@
 // guards against double installation.
 import "../bootstrap.js";
 import type { BridgeState, MioBridge, MioEnvironment } from "./types.js";
+import {
+  BlobClient,
+  type MioBlobError,
+  type OpenOptions,
+  type SaveBody,
+  type SaveOptions,
+} from "./blobs.js";
+
+export type { OpenOptions, SaveBody, SaveOptions } from "./blobs.js";
 
 /** Bridge contract version implemented by this package; mirrors the shell. */
 export const MIO_API_VERSION = "1.0.0";
@@ -35,6 +44,24 @@ export interface AppFeatures {
   storage: boolean;
 }
 
+/** Feature names, for code that forwards a feature flag dynamically. */
+export type FeatureName = keyof AppFeatures;
+
+/**
+ * The capability graph `mio.config.json` was built with.
+ *
+ * The same vocabulary as `PermissionName`: declaring a capability keeps its
+ * manifest entries, omitting it prunes them.
+ */
+export interface MioCapabilityGraph {
+  notifications?: boolean;
+  media?: {
+    read?: Array<"images" | "video">;
+    save?: boolean;
+  };
+  foreground?: boolean | { type?: string };
+}
+
 export interface AppInfo {
   id: string;
   name: string;
@@ -50,6 +77,13 @@ export interface AppInfo {
   /** Milliseconds since the shell started. */
   uptimeMs: number;
   features: AppFeatures;
+  /**
+   * The capability graph the app was built with.
+   *
+   * Absent when `mio.config.json` declared none, in which case the APK carries
+   * the template's full manifest and `features` reports what the platform has.
+   */
+  capabilities?: MioCapabilityGraph;
 }
 
 export interface PlatformInfo {
@@ -541,7 +575,74 @@ export const processApi = {
 
   onExit: (handler: (event: ProcessExitEvent) => void): Promise<() => void> =>
     Mio.on("process.exit", (data) => handler(data as ProcessExitEvent)),
+
+  /** A stdio pipe or the process itself failed. */
+  onError: (handler: (event: MioEventMap["process.error"]) => void): Promise<() => void> =>
+    Mio.on("process.error", handler),
 };
+
+/**
+ * Payload of every event the bridge pushes, keyed by name.
+ *
+ * One table means `Mio.on` can infer the handler argument from the event name
+ * instead of handing back `unknown` and leaving every page to cast.
+ */
+export interface MioEventMap {
+  "bridge.state": { state: BridgeState };
+  "app.lifecycle": { state: string };
+  "app.backPressed": { canGoBack: boolean };
+  "app.viewport": Viewport;
+  "app.systemBars": SystemBarsState;
+  "native.loaded": NativeHandle;
+  "native.event": NativeEvent;
+  "process.stdout": { id: string; pid: number; data: string };
+  "process.stderr": { id: string; pid: number; data: string };
+  "process.exit": ProcessExitEvent;
+  "process.error": { id: string; pid: number; stream: string; message: string };
+  "http.request": {
+    id: string;
+    method: string;
+    path: string;
+    query: string;
+    headers: Record<string, string | string[]>;
+    remote: string;
+    bodyBase64: string;
+  };
+  "http.progress": HttpProgress;
+  "window.state": WindowState;
+  "tray.click": { button: "left" | "right" };
+  "tray.menu": { id: string; label?: string };
+  "notify.denied": { id: number };
+}
+
+// The `string` overload keeps code that forwards a dynamic event name compiling;
+// a literal name picks the typed overload.
+function onEvent<K extends keyof MioEventMap>(
+  name: K,
+  handler: (data: MioEventMap[K]) => void,
+): Promise<() => void>;
+function onEvent(name: string, handler: (data: unknown) => void): Promise<() => void>;
+async function onEvent(name: string, handler: (data: unknown) => void): Promise<() => void> {
+  return (await getMio()).on(name, handler);
+}
+
+function offEvent<K extends keyof MioEventMap>(
+  name: K,
+  handler: (data: MioEventMap[K]) => void,
+): Promise<void>;
+function offEvent(name: string, handler: (data: unknown) => void): Promise<void>;
+async function offEvent(name: string, handler: (data: unknown) => void): Promise<void> {
+  (await getMio()).off(name, handler);
+}
+
+function onceEvent<K extends keyof MioEventMap>(
+  name: K,
+  handler: (data: MioEventMap[K]) => void,
+): Promise<() => void>;
+function onceEvent(name: string, handler: (data: unknown) => void): Promise<() => void>;
+async function onceEvent(name: string, handler: (data: unknown) => void): Promise<() => void> {
+  return (await getMio()).once(name, handler);
+}
 
 export const Mio = {
   get ready() {
@@ -551,18 +652,20 @@ export const Mio = {
   async connectionState(): Promise<BridgeState> {
     return (await getMio()).state;
   },
+  /**
+   * Connection state changes, unwrapped from the `{ state }` payload.
+   *
+   * The page can show an offline banner while the shell reconnects.
+   */
+  async onState(handler: (state: BridgeState) => void): Promise<() => void> {
+    return onEvent("bridge.state", ({ state }) => handler(state));
+  },
   async invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     return await invoke<T>(method, params);
   },
-  async on(name: string, handler: (data: unknown) => void): Promise<() => void> {
-    return (await getMio()).on(name, handler);
-  },
-  async off(name: string, handler: (data: unknown) => void): Promise<void> {
-    (await getMio()).off(name, handler);
-  },
-  async once(name: string, handler: (data: unknown) => void): Promise<() => void> {
-    return (await getMio()).once(name, handler);
-  },
+  on: onEvent,
+  off: offEvent,
+  once: onceEvent,
   process: processApi,
   native: nativeApi,
 };
@@ -584,6 +687,27 @@ export const app = {
    * handler when the page closed a dialog or moved between screens itself.
    */
   consumeBack: (): Promise<void> => invoke("app.consumeBack"),
+
+  /** Lifecycle changes, unwrapped to their state name (`resumed`, `paused`, …). */
+  onLifecycle: (handler: (state: string) => void): Promise<() => void> =>
+    Mio.on("app.lifecycle", ({ state }) => handler(state)),
+
+  /**
+   * Android back button, with the "did the page handle it" answer in one place.
+   *
+   * Return `true` when the page consumed the press (closed a dialog, went back a
+   * route); returning anything else lets the shell walk WebView history and exit
+   * at the root. The shell waits 400 ms for the answer, so decide synchronously.
+   */
+  onBack: (
+    handler: (event: { canGoBack: boolean }) => boolean | void,
+  ): Promise<() => void> =>
+    Mio.on("app.backPressed", (event) => {
+      if (handler(event) !== true) return;
+      void app.consumeBack().catch(() => {
+        // The bridge may already be gone; the shell will fall back to history.
+      });
+    }),
 };
 
 export const platform = {
@@ -629,18 +753,77 @@ export const platform = {
     invoke("platform.orientation", { mode }),
 };
 
+/**
+ * Blob transport used by the `fs` byte methods.
+ *
+ * The endpoint is resolved lazily: importing the package outside the shell must
+ * not touch the bridge (the module already fails fast on first call).
+ */
+const blobs = new BlobClient(async () => {
+  const bridge = await getMio();
+  return { url: (path: string) => bridge.blobUrl(path) };
+});
+
+/**
+ * URL the page can hand to the DOM.
+ *
+ * Newer shells mint a short-lived ticket bound to one path, so the bridge token
+ * never leaves JS memory. Older shells have no `fs.url`; falling back to the
+ * plain blob URL keeps those apps working at the cost of a token in the URL.
+ */
+async function blobTicketUrl(path: string): Promise<string> {
+  try {
+    const result = await invoke<{ url: string }>("fs.url", { path });
+    return result.url;
+  } catch (error) {
+    if ((error as MioBlobError | undefined)?.code !== "METHOD_NOT_FOUND") throw error;
+    return (await getMio()).blobUrl(path);
+  }
+}
+
 export const fs = {
   readText: (path: string): Promise<string> => invoke("fs.readText", { path }),
   writeText: (path: string, text: string): Promise<void> =>
     invoke("fs.writeText", { path, text }),
   appendText: (path: string, text: string): Promise<void> =>
     invoke("fs.appendText", { path, text }),
-  // Binary reads and writes go through the HTTP blob endpoint: they stream and
-  // avoid the base64 round trip that the JSON methods need.
-  readBytes: async (path: string): Promise<Uint8Array> =>
-    (await getMio()).readBlob(path),
+
+  // Binary reads and writes go through the HTTP blob endpoint: it streams,
+  // supports `Range`, and lets the page use the standard web types. The JSON
+  // methods above stay for small text, where one round trip beats two.
+  /** Opens a file for reading; resolves with a `Response` (`200` or `206`). */
+  open: (path: string, options?: OpenOptions): Promise<Response> =>
+    blobs.open(path, options),
+  /** Streams a file without buffering it in the page. */
+  stream: (
+    path: string,
+    options?: OpenOptions,
+  ): Promise<ReadableStream<Uint8Array>> => blobs.stream(path, options),
+  /** Reads a file into a `Blob` (disk-backed in Chromium for large files). */
+  blob: (path: string, options?: OpenOptions): Promise<Blob> =>
+    blobs.blob(path, options),
+  /** Reads a file into memory; fine for icons and config, not for video. */
+  bytes: (path: string, options?: OpenOptions): Promise<Uint8Array> =>
+    blobs.bytes(path, options),
+  /** Writes a `Blob` / `ArrayBuffer` / typed array, atomically. */
+  save: (path: string, data: SaveBody, options?: SaveOptions): Promise<void> =>
+    blobs.save(path, data, options),
+  /**
+   * URL for `<img>`, `<video>` or `<a download>`.
+   *
+   * Resolves through the shell and carries a short-lived ticket bound to this
+   * path, not the bridge token, so it is safe to leave in the DOM.
+   */
+  url: (path: string): Promise<string> => blobTicketUrl(path),
+
+  /** @deprecated Use `bytes()`. */
+  readBytes: async (path: string): Promise<Uint8Array> => blobs.bytes(path),
+  /** @deprecated Use `save()`. */
   writeBytes: async (path: string, data: Uint8Array | ArrayBuffer): Promise<void> =>
-    await (await getMio()).writeBlob(path, data),
+    blobs.save(path, data),
+  /** @deprecated Use `url()`; this URL carries the bridge token. */
+  blobUrl: async (path: string): Promise<string> => (await getMio()).blobUrl(path),
+
   list: (path = "."): Promise<FileEntry[]> => invoke("fs.list", { path }),
   stat: (path: string): Promise<FileStat | null> => invoke("fs.stat", { path }),
   mkdir: (path: string): Promise<void> => invoke("fs.mkdir", { path }),
@@ -650,8 +833,6 @@ export const fs = {
   /** Copies a file or directory; files stream through a temporary sibling. */
   copy: (from: string, to: string): Promise<void> => invoke("fs.copy", { from, to }),
   exists: (path: string): Promise<boolean> => invoke("fs.exists", { path }),
-  /** URL usable with fetch() for streaming reads (Range supported). */
-  blobUrl: async (path: string): Promise<string> => (await getMio()).blobUrl(path),
 };
 
 export interface HttpRequestOptions {
@@ -806,15 +987,49 @@ export const http = {
   onProgress: (handler: (progress: HttpProgress) => void): Promise<() => void> =>
     Mio.on("http.progress", (data) => handler(data as HttpProgress)),
 };
+/**
+ * System file dialogs.
+ *
+ * Picked files are copied into the sandbox before they are returned, so every
+ * path from `openFile` / `openFiles` is usable with `fs.*` straight away.
+ */
 export const dialog = {
   openFile: (extensions?: string[]): Promise<string | null> =>
     invoke("dialog.openFile", { extensions }),
   openFiles: (extensions?: string[]): Promise<string[]> =>
     invoke("dialog.openFiles", { extensions }),
+  /**
+   * Directory picker. Desktop only: Android answers with a `content://` tree
+   * URI that no `fs.*` method can read, so it reports `UNSUPPORTED` there.
+   */
   openDirectory: (): Promise<string | null> => invoke("dialog.openDirectory"),
+  /**
+   * Save dialog that returns a path to write later. Desktop only: Android's
+   * Storage Access Framework never hands out a writable path; use `saveBytes`.
+   */
   saveFile: (suggestedName?: string): Promise<string | null> =>
     invoke("dialog.saveFile", { suggestedName }),
-
+  /**
+   * Save dialog that writes the bytes itself — the Android-compatible shape.
+   *
+   * Resolves to `true` when the user saved and `false` when they cancelled.
+   * The bytes travel over the bridge as base64, so this is for documents and
+   * images; for large files write into the sandbox with `fs.save` and hand the
+   * file to the system with `share.file`.
+   */
+  saveBytes: async (
+    suggestedName: string,
+    data: Uint8Array | ArrayBuffer | Blob,
+    options: { mimeType?: string } = {},
+  ): Promise<boolean> => {
+    const bytes =
+      data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data;
+    return await invoke<boolean>("dialog.saveBytes", {
+      suggestedName,
+      mimeType: options.mimeType,
+      data: toBase64(bytes),
+    });
+  },
 };
 
 export const notify = {
@@ -834,9 +1049,17 @@ export const notify = {
     text?: string;
     progress: number;
     max?: number;
-  }): Promise<{ id: number }> => invoke("notify.progress", options),
+  }): Promise<{ id: number; requested?: boolean }> =>
+    invoke("notify.progress", options),
   cancel: (id: number): Promise<{ cancelled: boolean }> =>
     invoke("notify.cancel", { id }),
+  /**
+   * Fires when the user refuses the notification permission after `send` or
+   * `progress` returned `requested: true`, so a page can stop pretending the
+   * notification was delivered.
+   */
+  onDenied: (handler: (event: { id: number }) => void): Promise<() => void> =>
+    Mio.on("notify.denied", (data) => handler(data as { id: number })),
 };
 
 export interface PickedImage {
@@ -871,9 +1094,60 @@ export const media = {
     invoke("media.saveImage", options),
 };
 
+/** Runtime permission names; the same names appear in `mio.config.json`. */
+export type PermissionName =
+  | "notifications"
+  | "media.images"
+  | "media.video"
+  | "media.save";
+
+/**
+ * Outcome of a permission check or request.
+ *
+ * `notApplicable` means asking would be a no-op: the app was built without the
+ * capability (the permission was pruned from the manifest), or the platform has
+ * no runtime permissions.
+ */
+export type PermissionState =
+  | "granted"
+  | "denied"
+  | "permanentlyDenied"
+  | "notApplicable";
+
+/**
+ * Runtime permissions, through one entry point.
+ *
+ * A denial is a normal answer, not an error: these calls resolve with a state.
+ * They only reject for an unknown name or a broken channel.
+ */
+export const permissions = {
+  /** Current state; without a name, the state of every known permission. */
+  status: async (
+    name?: PermissionName,
+  ): Promise<PermissionState | Record<PermissionName, PermissionState>> => {
+    const result = await invoke<Record<string, PermissionState> | { state: PermissionState }>(
+      "permissions.status",
+      name === undefined ? {} : { name },
+    );
+    return name === undefined
+      ? (result as Record<PermissionName, PermissionState>)
+      : (result as { state: PermissionState }).state;
+  },
+  /** Asks the system; resolves with the answer, including `permanentlyDenied`. */
+  request: async (name: PermissionName): Promise<PermissionState> => {
+    const result = await invoke<{ state: PermissionState }>("permissions.request", { name });
+    return result.state;
+  },
+  /** Opens this app's system settings — the only way out of `permanentlyDenied`. */
+  openSettings: (): Promise<void> => invoke("permissions.openSettings"),
+};
+
 export const storage = {
   /** Current storage permission state (Android only). */
-  status: (): Promise<{ granted: boolean; scoped: boolean }> => invoke("storage.status"),
+  status: (
+    type: "images" | "video" = "images",
+  ): Promise<{ granted: boolean; scoped: boolean }> =>
+    invoke("storage.status", { type }),
 
   /**
    * Requests read access to images/videos (Android 13+) or the legacy external

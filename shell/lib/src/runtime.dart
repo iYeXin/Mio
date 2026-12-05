@@ -48,7 +48,18 @@ class MioRuntime {
   final Uint8List? splashLight;
   final Uint8List? splashDark;
 
-  String get webUrl => devUrl == null ? server.url : server.devUrlWithBoot();
+  /// First URL the WebView loads.
+  ///
+  /// In a packaged app this is the token handshake, which redirects to
+  /// [entryUrl]; in dev the page is served by Vite and carries the token in its
+  /// query string.
+  String get webUrl => devUrl == null ? server.openUrl : server.devUrlWithBoot();
+
+  /// Where the page ends up once it is running.
+  ///
+  /// The back button treats this as the app root, so it must be the post-
+  /// redirect URL rather than [webUrl].
+  String get entryUrl => devUrl == null ? server.url : server.devUrlWithBoot();
 
   /// Loads the app archive and manifest, but does not bind the local server yet.
   ///

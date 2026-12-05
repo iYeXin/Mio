@@ -66,4 +66,45 @@ void main() {
 
     expect(await target.readAsString(), 'AB');
   });
+
+  test('serializes concurrent writes to one path', () async {
+    final target = File('${root.path}/race.bin');
+    Stream<List<int>> payload(int value) async* {
+      for (var index = 0; index < 64; index += 1) {
+        yield List<int>.filled(1024, value);
+      }
+    }
+
+    await Future.wait(<Future<void>>[
+      atomicWriteStream(target, payload(1)),
+      atomicWriteStream(target, payload(2)),
+    ]);
+
+    final bytes = await target.readAsBytes();
+    expect(bytes.length, 64 * 1024);
+    expect(
+      bytes.toSet().length,
+      1,
+      reason: 'a torn write mixes the two payloads',
+    );
+    final leftovers =
+        await Directory(root.path).list().where((entity) => entity.path.endsWith('.part')).length;
+    expect(leftovers, 0);
+  });
+
+  test('a failed write does not block the next one to the same path', () async {
+    final target = File('${root.path}/after-failure.bin');
+    Stream<List<int>> failing() async* {
+      yield <int>[1];
+      throw const FileSystemException('disk on fire');
+    }
+
+    await expectLater(
+      atomicWriteStream(target, failing()),
+      throwsA(isA<FileSystemException>()),
+    );
+    await atomicWriteBytes(target, <int>[7]);
+
+    expect(await target.readAsBytes(), <int>[7]);
+  });
 }

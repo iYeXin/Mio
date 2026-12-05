@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import 'app_manifest.dart';
 import 'errors.dart';
+import 'mime.dart';
 
 /// Platform-specific device capabilities.
 ///
@@ -30,8 +31,6 @@ class MioDeviceApi {
 
   Future<Object?> call(String method, Map<String, dynamic> params) async {
     switch (method) {
-      case 'notify.send':
-        return await _send(params);
       case 'media.pickImage':
         return await _pickImage(max: 1);
       case 'media.pickImages':
@@ -40,13 +39,9 @@ class MioDeviceApi {
       case 'media.saveImage':
         return await _saveImage(params);
       case 'storage.status':
-        return await _storageStatus();
+        return await _storageStatus(params);
       case 'storage.request':
         return await _storageRequest(params);
-      case 'notify.progress':
-        return await _notifyProgress(params);
-      case 'notify.cancel':
-        return await _notifyCancel(params);
       case 'foreground.start':
         return await _foregroundStart(params);
       case 'foreground.stop':
@@ -68,32 +63,6 @@ class MioDeviceApi {
     }
   }
 
-  Future<Object?> _send(Map<String, dynamic> params) async {
-    if (platformName != 'android') {
-      throw MioApiException(
-        'UNSUPPORTED',
-        'notify.send is only available on Android',
-      );
-    }
-    final title = _string(params, 'title') ?? 'Mio';
-    final body = _string(params, 'body') ?? '';
-    final id = params['id'];
-    try {
-      await _channel.invokeMethod<void>('notify.send', {
-        'title': title,
-        'body': body,
-        'id': id is int ? id : null,
-      });
-      return <String, Object?>{'id': id is int ? id : 4001};
-    } on PlatformException catch (error) {
-      throw MioApiException(
-        'NOTIFY_FAILED',
-        error.message ?? 'Could not post the notification',
-        {'code': error.code},
-      );
-    }
-  }
-
   Future<bool> _foregroundRunning() async {
     try {
       final result = await _channel.invokeMapMethod<String, Object?>(
@@ -102,40 +71,6 @@ class MioDeviceApi {
       return result?['running'] == true;
     } on PlatformException {
       return false;
-    }
-  }
-
-  Future<Object?> _notifyProgress(Map<String, dynamic> params) async {
-    if (platformName != 'android') {
-      throw MioApiException('UNSUPPORTED', 'notify.progress is Android only');
-    }
-    final id = params['id'];
-    try {
-      await _channel.invokeMethod<void>('notify.progress', {
-        'id': id is int ? id : 4002,
-        'title': _string(params, 'title') ?? manifest.name,
-        'text': _string(params, 'text') ?? '',
-        'progress': params['progress'] is int ? params['progress'] : 0,
-        'max': params['max'] is int ? params['max'] : 100,
-      });
-      return <String, Object?>{'id': id is int ? id : 4002};
-    } on PlatformException catch (error) {
-      throw MioApiException('NOTIFY_FAILED', error.message ?? 'progress failed');
-    }
-  }
-
-  Future<Object?> _notifyCancel(Map<String, dynamic> params) async {
-    if (platformName != 'android') {
-      throw MioApiException('UNSUPPORTED', 'notify.cancel is Android only');
-    }
-    final id = params['id'];
-    try {
-      await _channel.invokeMethod<void>('notify.cancel', {
-        'id': id is int ? id : 4001,
-      });
-      return <String, Object?>{'cancelled': true};
-    } on PlatformException catch (error) {
-      throw MioApiException('NOTIFY_FAILED', error.message ?? 'cancel failed');
     }
   }
 
@@ -158,6 +93,9 @@ class MioDeviceApi {
         {
           'path': absolute,
           'album': album is String && album.isNotEmpty ? album : 'Mio',
+          // The shell used to hard-code image/png, which wrote JPEG bytes
+          // under a PNG mime type.
+          'mimeType': mimeForPath(absolute),
         },
       );
       return result;
@@ -169,12 +107,15 @@ class MioDeviceApi {
     }
   }
 
-  Future<Object?> _storageStatus() async {
+  Future<Object?> _storageStatus([Map<String, dynamic> params = const {}]) async {
     if (platformName != 'android') {
       throw MioApiException('UNSUPPORTED', 'storage.status is Android only');
     }
+    final type = params['type'];
     try {
-      return await _channel.invokeMapMethod<String, Object?>('storage.status');
+      return await _channel.invokeMapMethod<String, Object?>('storage.status', {
+        'type': type is String && type.isNotEmpty ? type : 'images',
+      });
     } on PlatformException catch (error) {
       throw MioApiException('STORAGE_ERROR', error.message ?? 'storage.status failed');
     }
@@ -215,7 +156,7 @@ class MioDeviceApi {
           .relative(target.path, from: p.join(dataDir.path, 'app'))
           .replaceAll('\\', '/'),
       'name': file.name,
-      'mime': _mimeOf(target.path),
+      'mime': mimeForPath(target.path),
       'size': target.lengthSync(),
     };
   }
@@ -306,24 +247,5 @@ class MioDeviceApi {
   String? _string(Map<String, dynamic> params, String key) {
     final value = params[key];
     return value is String && value.isNotEmpty ? value : null;
-  }
-
-  String _mimeOf(String path) {
-    final extension = p.extension(path).toLowerCase();
-    switch (extension) {
-      case '.png':
-        return 'image/png';
-      case '.jpg':
-      case '.jpeg':
-        return 'image/jpeg';
-      case '.webp':
-        return 'image/webp';
-      case '.gif':
-        return 'image/gif';
-      case '.bmp':
-        return 'image/bmp';
-      default:
-        return 'application/octet-stream';
-    }
   }
 }
