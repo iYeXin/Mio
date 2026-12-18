@@ -40,6 +40,14 @@ class MioBlobTickets {
     return entry.path;
   }
 
+  /// Like [redeem], but also removes the ticket: for channels whose URL may be
+  /// replayed only once.
+  String? consume(String ticket) {
+    final path = redeem(ticket);
+    _tickets.remove(ticket);
+    return path;
+  }
+
   /// Number of live tickets; used by tests.
   int get length => _tickets.length;
 

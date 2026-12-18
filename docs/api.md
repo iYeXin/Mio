@@ -25,6 +25,7 @@ const unsubscribe = await Mio.on("app.lifecycle", (event) => {
 | [Android 能力](api/android.md) | `notify`、`media`、`permissions`、`storage`、`foreground` |
 | [桌面（Windows）](api/desktop.md) | `tray`、`windowApi`、`processApi` |
 | [HTTP](api/http.md) | `http` 请求、下载、上传、本地服务 |
+| [TCP](api/tcp.md) | 原始 TCP 连接、数据通道、流控与关闭语义 |
 | [原生库](api/native.md) | `nativeApi` |
 
 ## 运行环境
@@ -32,7 +33,7 @@ const unsubscribe = await Mio.on("app.lifecycle", (event) => {
 壳在注入 bootstrap 时（早于任何应用代码）设置一个全局标记：
 
 ```js
-window.__MIO__; // { platform: "android" | "windows", apiVersion: "2.0.0", theme: "light" | "dark", app: { id, name, version } }
+window.__MIO__; // { platform: "android" | "windows", apiVersion: "2.1.0", theme: "light" | "dark", app: { id, name, version } }
 ```
 
 `theme` 是 `window.theme` 解析后的启动主题（`system` 已按当时的系统亮度解析成
@@ -185,7 +186,7 @@ Promise 以 `MioError` 拒绝，带 `code`、`message`、`data`。`code` 是稳�
 `mio-manifest.json` 声明所需的 API 版本，构建时自动写入：
 
 ```json
-{ "requires": { "apiVersion": "2.0.0" } }
+{ "requires": { "apiVersion": "2.1.0" } }
 ```
 
 Shell 启动时校验：主版本必须相同，运行时版本必须 ≥ 要求版本。不满足时显示错误页。

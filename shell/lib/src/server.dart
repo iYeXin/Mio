@@ -57,8 +57,26 @@ class MioServer {
   /// Cookie that carries the token between the handshake and the page.
   static const String _cookieName = '__mio_token';
 
-  /// Capability URLs handed to the DOM, keyed by one sandbox path each.
+  /// Capability URLs handed to the DOM, keyed by sandbox path.
   final MioBlobTickets _tickets = MioBlobTickets();
+
+  /// Single-use URLs for TCP data channels, keyed by connection id.
+  final MioBlobTickets _tcpTickets = MioBlobTickets(ttl: const Duration(seconds: 30));
+
+  /// WebSocket URL that carries one TCP connection's bytes.
+  ///
+  /// The ticket is single-use and short-lived: it is redeemed by the upgrade
+  /// handler and cannot attach to another connection.
+  String tcpChannelUrl(String id) {
+    final ticket = _tcpTickets.mint(id);
+    return Uri(
+      scheme: 'ws',
+      host: host,
+      port: port,
+      path: '/__mio__/tcp',
+      queryParameters: <String, String>{'id': id, 'ticket': ticket},
+    ).toString();
+  }
 
   /// URL for `<img>`, `<video>` and `<a download>`.
   ///
@@ -110,6 +128,7 @@ class MioServer {
     }
     api.bindEventSink(_broadcast);
     api.bindBlobUrlFactory(blobTicketUrl);
+    api.bindTcpUrlFactory(tcpChannelUrl);
     _subscription = _server!.listen(
       _handleRequest,
       onError: (Object error, StackTrace stack) {
@@ -142,6 +161,7 @@ class MioServer {
     _server = null;
     api.bindEventSink(null);
     api.bindBlobUrlFactory(null);
+    api.bindTcpUrlFactory(null);
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
@@ -170,6 +190,10 @@ class MioServer {
       }
       if (path == '/__mio__/blob') {
         await _handleBlob(request);
+        return;
+      }
+      if (path == '/__mio__/tcp') {
+        await _handleTcp(request);
         return;
       }
 
@@ -439,6 +463,48 @@ class MioServer {
     request.response.statusCode = HttpStatus.noContent;
     _applyCors(request, origin);
     await request.response.close();
+  }
+
+  /// Upgrades a TCP connection's data channel.
+  ///
+  /// Bytes flow as WebSocket binary frames in both directions; the JSON-RPC
+  /// bridge only ever sees the control calls. The ticket is consumed on use,
+  /// so a leaked URL cannot open a second channel.
+  Future<void> _handleTcp(HttpRequest request) async {
+    final origin = request.headers.value('origin');
+    if (origin == null || !_originAllowed(origin)) {
+      await _forbidden(request);
+      return;
+    }
+    final upgrade = request.headers.value('upgrade');
+    if (upgrade == null || upgrade.toLowerCase() != 'websocket') {
+      request.response.statusCode = HttpStatus.badRequest;
+      request.response.headers.contentType = ContentType.text;
+      request.response.write('Expected a WebSocket upgrade');
+      await request.response.close();
+      return;
+    }
+    final id = request.uri.queryParameters['id'];
+    final ticket = request.uri.queryParameters['ticket'];
+    if (id == null || ticket == null) {
+      await _forbidden(request);
+      return;
+    }
+    final bound = _tcpTickets.consume(ticket);
+    if (bound == null || bound != id) {
+      await _forbidden(request);
+      return;
+    }
+    final WebSocket socket;
+    try {
+      socket = await WebSocketTransformer.upgrade(request);
+    } on Object {
+      // The client gave up mid-handshake; nothing to attach.
+      return;
+    }
+    if (!api.tcp.attach(id, socket)) {
+      await socket.close(WebSocketStatus.policyViolation, 'unknown connection');
+    }
   }
 
   /// Issues the bridge cookie and hands the WebView on to the page.

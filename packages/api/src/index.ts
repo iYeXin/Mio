@@ -12,9 +12,20 @@ import {
 } from "./blobs.js";
 
 export type { OpenOptions, SaveBody, SaveOptions } from "./blobs.js";
+import { TcpClient } from "./tcp.js";
+
+export { TcpConnection } from "./tcp.js";
+export type {
+  TcpCloseEvent,
+  TcpConnectOptions,
+  TcpInfo,
+  TcpSetOptions,
+  TcpSocketLike,
+  TcpTransport,
+} from "./tcp.js";
 
 /** Bridge contract version implemented by this package; mirrors the shell. */
-export const MIO_API_VERSION = "2.0.0";
+export const MIO_API_VERSION = "2.1.0";
 
 export type {
   BridgeState,
@@ -36,6 +47,8 @@ export interface AppFeatures {
   media: boolean;
   /** Android foreground service, enabled by the app's config. */
   foreground: boolean;
+  /** Raw TCP connections (`tcp.*`). */
+  tcp: boolean;
   /** Windows tray icon. */
   tray: boolean;
   /** System share sheet. */
@@ -970,6 +983,17 @@ export const files = {
   requestDocuments: (): Promise<LocationInfo | null> =>
     invoke("files.requestDocuments", undefined, NO_TIMEOUT),
 };
+
+/**
+ * Raw TCP connections.
+ *
+ * `tcp.connect()` resolves once the connection and its binary data channel are
+ * ready; payload never goes through JSON or base64. See `TcpConnection` for
+ * flow control (`pause`/`resume`, `bufferedAmount`) and close semantics. The
+ * connect options cover timeouts, local binding and the acknowledgement window
+ * used for flow control.
+ */
+export const tcp = new TcpClient({ invoke: (method, params) => invoke(method, params) });
 
 export interface HttpRequestOptions {
   url: string;

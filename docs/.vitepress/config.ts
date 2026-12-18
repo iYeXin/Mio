@@ -45,6 +45,7 @@ export default defineConfig({
           { text: 'Android 能力', link: '/api/android' },
           { text: '桌面（Windows）', link: '/api/desktop' },
           { text: 'HTTP', link: '/api/http' },
+          { text: 'TCP', link: '/api/tcp' },
           { text: '原生库', link: '/api/native' },
         ],
       },

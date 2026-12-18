@@ -25,6 +25,7 @@
 | `features.foreground` | 前台服务可用（Android 且配置声明 `android.foregroundService` 或 `capabilities.foreground`） |
 | `features.storage` | 存储权限查询可用（Android，且声明了 `media.read`） |
 | `features.tray` | 托盘可用（Windows） |
+| `features.tcp` | 原始 TCP 连接可用（Android、Windows） |
 | `features.share` | 系统分享可用 |
 
 `capabilities` 是构建时写进归档的能力声明（`mio.config.json` 的 `capabilities`）：

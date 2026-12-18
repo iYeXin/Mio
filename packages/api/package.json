@@ -19,7 +19,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test test/blobs.test.ts"
+    "test": "node --import tsx --test test/blobs.test.ts test/tcp.test.ts"
   },
   "engines": {
     "node": ">=20"

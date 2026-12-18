@@ -27,11 +27,12 @@ import 'notifications.dart';
 import 'permissions.dart';
 import 'platform_actions.dart';
 import 'process_manager.dart';
+import 'tcp_api.dart';
 import 'window_actions.dart';
 
 export 'errors.dart' show MioApiException;
 
-const String mioApiVersion = '2.0.0';
+const String mioApiVersion = '2.1.0';
 
 /// Color the shell paints behind the Android status bar (set via platform.setSystemBars).
 final ValueNotifier<Color?> mioSystemBarColor = ValueNotifier<Color?>(null);
@@ -56,6 +57,7 @@ class MioApi with WidgetsBindingObserver {
     KnownFolders? knownFolders,
     MediaStoreClient? mediaStore,
     SafStore? saf,
+    MioTcpApi? tcp,
     this.asar,
   })  : _fsRoot = Directory(p.join(dataDir.path, 'app')),
         platformActions = createPlatformActions(platformName) {
@@ -90,6 +92,7 @@ class MioApi with WidgetsBindingObserver {
       platformName: platformName,
       emit: emit,
     );
+    _tcp = tcp ?? MioTcpApi();
     _http = MioHttpApi(
       emit: emit,
       resolvePath: _resolvePath,
@@ -176,6 +179,11 @@ class MioApi with WidgetsBindingObserver {
 
   late final MioProcessManager _processManager;
   late final MioNativeManager _nativeManager;
+  late final MioTcpApi _tcp;
+
+  /// Raw TCP connections; the server binds the data-channel URL factory.
+  MioTcpApi get tcp => _tcp;
+
   late final MioHttpApi _http;
   late final MioDeviceApi _device;
   late final MioExtrasApi _extras;
@@ -197,6 +205,11 @@ class MioApi with WidgetsBindingObserver {
 
   void bindBlobUrlFactory(String Function(String path)? factory) {
     _blobUrlFactory = factory;
+  }
+
+  /// Mints the single-use WebSocket URL for a TCP connection's data channel.
+  void bindTcpUrlFactory(String Function(String id)? factory) {
+    _tcp.bindUrlFactory(factory);
   }
 
   void emit(String name, Object? data) {
@@ -363,6 +376,7 @@ class MioApi with WidgetsBindingObserver {
             'storage': platformName == 'android' && manifest.mediaReadEnabled,
             'tray': platformName == 'windows',
             'share': platformName == 'android' || platformName == 'windows',
+            'tcp': true,
           },
           if (manifest.capabilities != null) 'capabilities': manifest.capabilities,
         };
@@ -574,6 +588,8 @@ class MioApi with WidgetsBindingObserver {
         return await _log(params);
       case final method when method.startsWith('http.'):
         return await _http.call(method, params);
+      case final method when method.startsWith('tcp.'):
+        return await _tcp.call(method, params);
       case final method
           when method.startsWith('notify.') ||
               method.startsWith('media.') ||
@@ -611,6 +627,8 @@ class MioApi with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     bindEventSink(null);
     bindBlobUrlFactory(null);
+    bindTcpUrlFactory(null);
+    await _tcp.dispose();
     await _nativeManager.close();
     await _processManager.killAll();
     await _http.dispose();

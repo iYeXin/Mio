@@ -3,6 +3,18 @@
 本文件记录 Mio 的对外变更。版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)；
 `MIO_API_VERSION`（桥契约）与 CLI 版本分开演进，见 [docs/release.md](docs/release.md)。
 
+## 未发布
+
+- **新增 `tcp` 命名空间（桥契约 2.1.0）**：页面直接控制原始 TCP 连接。控制调用
+  （`tcp.connect` / `close` / `pause` / `resume` / `finish` / `setOption` / `list` /
+  `info`）走 JSON-RPC；**字节不走**——每条连接有自己的 WebSocket 二进制通道，不经过
+  JSON 或 base64。两个方向都有有界背压：壳 → 页面用页面回执的窗口（`windowBytes`，
+  默认 256 KB）在页面处理慢时暂停 TCP 套接字，页面 → 壳在套接字写缓冲积压时暂停
+  WebSocket 读取（页面可用 `conn.bufferedAmount` 节流）；`finish()` 支持半关闭（发 FIN
+  后继续接收），`destroy()` 立即关闭；连接默认关闭 Nagle，可选本地绑定、连接超时与
+  空闲超时。新应用需要桥契约 2.1.0（壳由 `requires.apiVersion` 检查）。
+- `app.info().features` 新增 `tcp` 字段。
+
 ## 2.0.0 — 2026-12-05
 
 - **新增 `files` 命名空间（2.0）**：用"位置（location）"表达沙箱之外的文件，而不是裸路径。

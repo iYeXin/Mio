@@ -90,7 +90,8 @@ function Get-PublicApiName([string]$method) {
 
 Check "every bridge method is documented" {
   $api = Get-Content "shell/lib/src/api.dart" -Raw
-  $sdk = Get-Content "packages/api/src/index.ts" -Raw
+  # Scan every SDK module, not just the entry: tcp.* lives in tcp.ts.
+  $sdk = (Get-ChildItem "packages/api/src" -Filter *.ts | ForEach-Object { Get-Content $_.FullName -Raw }) -join [Environment]::NewLine
   # The API reference is split into pages; every method must be documented in one.
   $docs = (Get-Content "docs/api.md" -Raw) + [Environment]::NewLine +
     ((Get-ChildItem "docs/api" -Filter *.md | ForEach-Object { Get-Content $_.FullName -Raw }) -join [Environment]::NewLine)

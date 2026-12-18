@@ -7,7 +7,7 @@ Mio 有三个独立演进的版本号：
 | 版本 | 位置 | 含义 |
 |---|---|---|
 | `MIO_CLI_VERSION` | 各 `package.json`（`packages/cli/src/constants.ts` 从它派生） | CLI 与 npm 包的版本，当前 `2.0.0` |
-| `MIO_API_VERSION` | `packages/cli/src/constants.ts`、`shell/lib/src/api.dart`、`@iyexin/mio-api` | 桥契约版本，当前 `2.0.0` |
+| `MIO_API_VERSION` | `packages/cli/src/constants.ts`、`shell/lib/src/api.dart`、`@iyexin/mio-api` | 桥契约版本，当前 `2.1.0` |
 | `mioTemplateVersion` | `shell/lib/src/api.dart` | 壳模板版本 |
 
 规则：
