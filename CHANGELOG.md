@@ -3,7 +3,7 @@
 本文件记录 Mio 的对外变更。版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)；
 `MIO_API_VERSION`（桥契约）与 CLI 版本分开演进，见 [docs/release.md](docs/release.md)。
 
-## 未发布
+## 2.1.0 — 2026-12-18
 
 - **新增 `tcp` 命名空间（桥契约 2.1.0）**：页面直接控制原始 TCP 连接。控制调用
   （`tcp.connect` / `close` / `pause` / `resume` / `finish` / `setOption` / `list` /
