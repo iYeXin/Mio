@@ -151,7 +151,7 @@ WebView 加载期间保持显示，页面加载完成后再切到页面。只设
 |---|---|
 | `notifications` | 保留 `POST_NOTIFICATIONS` |
 | `bluetooth` | 保留 `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`，以及 Android 11 及以下需要的 `BLUETOOTH` / `BLUETOOTH_ADMIN` / `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` |
-| `microphone` | 保留 `RECORD_AUDIO`；首次采集前通过 `permissions.request("microphone")` 申请运行时授权 |
+| `microphone` | 保留 `RECORD_AUDIO` 与 WebView 所需的 `MODIFY_AUDIO_SETTINGS`；首次采集前通过 `permissions.request("microphone")` 申请运行时授权 |
 | `media.read` | `"images"` / `"video"` 对应 `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`，并保留 `READ_MEDIA_VISUAL_USER_SELECTED`（Android 14+ 部分访问）及 `READ_EXTERNAL_STORAGE`（API ≤ 32） |
 | `media.save` | `minSdk < 29` 时保留 `WRITE_EXTERNAL_STORAGE`；29+ 不需要权限 |
 | `foreground` | 保留 `FOREGROUND_SERVICE` 与同类型权限，保留 `<service>` 并把其 `foregroundServiceType` 写成同类型位掩码；`true` 等价于 `{ "type": "dataSync" }`；支持 `dataSync` / `mediaPlayback` / `phoneCall` / `location` / `connectedDevice` / `mediaProjection` / `camera` / `microphone` / `health` / `remoteMessaging` / `specialUse` |

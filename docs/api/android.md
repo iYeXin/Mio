@@ -40,7 +40,7 @@ Android 版本间的权限拆分。
 | 名称 | 对应权限 |
 |---|---|
 | `notifications` | `POST_NOTIFICATIONS`（Android 13+；更低版本视为已授予） |
-| `microphone` | `RECORD_AUDIO`（所有支持版本都需要运行时授权；需声明 `capabilities.microphone`） |
+| `microphone` | `RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`（前者需要运行时授权；需声明 `capabilities.microphone`） |
 | `media.images` | `READ_MEDIA_IMAGES`（13+）/ `READ_EXTERNAL_STORAGE`（≤12） |
 | `media.video` | `READ_MEDIA_VIDEO`（13+）/ `READ_EXTERNAL_STORAGE`（≤12） |
 | `media.save` | `WRITE_EXTERNAL_STORAGE`（≤28）；29+ 不需要权限 |
@@ -82,7 +82,7 @@ if ((await permissions.status("microphone")) === "denied") {
 ### 麦克风
 
 在 `mio.config.json` 的 `capabilities` 中声明 `"microphone": true`，构建时才会保留 APK
-清单的 `RECORD_AUDIO` 权限。未声明时，`permissions.status/request("microphone")`
+清单的 `RECORD_AUDIO` 与 `MODIFY_AUDIO_SETTINGS` 权限。未声明时，`permissions.status/request("microphone")`
 直接返回 `notApplicable`。
 
 首次采集前可调用 `permissions.request("microphone")` 弹出系统对话框。Android WebView

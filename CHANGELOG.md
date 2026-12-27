@@ -3,6 +3,17 @@
 本文件记录 Mio 的对外变更。版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)；
 `MIO_API_VERSION`（桥契约）与 CLI 版本分开演进，见 [docs/release.md](docs/release.md)。
 
+## 3.0.1 — 2026-12-27
+
+- **修复 `PipSession.stop()` 没有真正退出 PiP**：之前先中止帧通道，壳收到通道 reset
+  后清理了会话，后面的 `pip.stop` 直接返回，系统 PiP 窗口仍留在屏幕上。现在会先请求
+  Activity 回到前台、退出 PiP，再释放帧通道。Android 17 AVD 上验证窗口实际退出，
+  页面后续逻辑继续执行。
+- **补齐 WebView 麦克风所需权限**：模板现在声明、`capabilities.microphone` 保留并写入
+  `MODIFY_AUDIO_SETTINGS`。缺少它时 Android WebView 的
+  `getUserMedia({ audio: true })` 会报 `NotReadableError: Could not start audio source`；
+  补齐后 AVD 返回 `live` 音频轨道。桥契约保持 3.0.0。
+
 ## 3.0.0 — 2026-12-27
 
 - **权限系统增强与麦克风权限**：新增 `capabilities.microphone`（构建时保留/裁剪

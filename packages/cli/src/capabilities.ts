@@ -35,6 +35,8 @@ const PRUNABLE_PERMISSIONS = [
   "android.permission.ACCESS_COARSE_LOCATION",
   // Microphone capture requires a runtime prompt on every supported Android.
   "android.permission.RECORD_AUDIO",
+  // WebView refuses to route microphone input without this normal permission.
+  "android.permission.MODIFY_AUDIO_SETTINGS",
 ] as const;
 
 /** Components the template declares for the foreground service. */
@@ -104,7 +106,9 @@ export function manifestPlanFor(config: MioConfig): ManifestPlan | undefined {
 
   if (capabilities.microphone === true) {
     keep.add("android.permission.RECORD_AUDIO");
+    keep.add("android.permission.MODIFY_AUDIO_SETTINGS");
     add.add("android.permission.RECORD_AUDIO");
+    add.add("android.permission.MODIFY_AUDIO_SETTINGS");
   }
 
   const read = capabilities.media?.read ?? [];

@@ -38,6 +38,7 @@ const ALL_PRUNABLE = [
   "android.permission.ACCESS_FINE_LOCATION",
   "android.permission.ACCESS_COARSE_LOCATION",
   "android.permission.RECORD_AUDIO",
+  "android.permission.MODIFY_AUDIO_SETTINGS",
 ];
 
 test("no capabilities keeps the template untouched", () => {
@@ -168,16 +169,25 @@ test("bluetooth keeps the modern and legacy BLE permission sets", () => {
   assert.ok(plan.permissionsToAdd.includes("android.permission.BLUETOOTH_CONNECT"));
 });
 
-test("microphone keeps and adds RECORD_AUDIO only when declared", () => {
+test("microphone keeps and adds audio capture permissions only when declared", () => {
   const enabled = manifestPlanFor({ ...base, capabilities: { microphone: true } })!;
   assert.ok(!enabled.permissionsToRemove.includes("android.permission.RECORD_AUDIO"));
   assert.ok(enabled.permissionsToAdd.includes("android.permission.RECORD_AUDIO"));
+  assert.ok(!enabled.permissionsToRemove.includes(
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+  ));
+  assert.ok(enabled.permissionsToAdd.includes(
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+  ));
 
   const disabled = manifestPlanFor({
     ...base,
     capabilities: { media: { read: ["images"] } },
   })!;
   assert.ok(disabled.permissionsToRemove.includes("android.permission.RECORD_AUDIO"));
+  assert.ok(disabled.permissionsToRemove.includes(
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+  ));
 });
 
 test("media read keeps Android 14 selected-media access", () => {

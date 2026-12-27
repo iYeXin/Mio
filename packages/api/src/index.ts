@@ -2084,10 +2084,13 @@ export const pip = {
       writeFrame,
       stop: async (): Promise<void> => {
         if (stopped) return;
+        // Ask the shell to leave PiP before aborting the frame channel. A
+        // channel reset also tears down the shell session, so aborting first
+        // would skip the native exit request entirely.
+        await invoke("pip.stop");
         stopped = true;
         stopPump?.();
         channel.abort("PiP stopped");
-        await invoke("pip.stop");
       },
     };
 
