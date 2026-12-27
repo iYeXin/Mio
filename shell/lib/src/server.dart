@@ -30,6 +30,7 @@ class MioServer {
   String? _token;
   String? _devOrigin;
   final Set<WebSocket> _sockets = <WebSocket>{};
+  final Set<WebSocket> _dataSockets = <WebSocket>{};
   StreamSubscription<HttpRequest>? _subscription;
 
   int get port => _server?.port ?? 0;
@@ -63,6 +64,9 @@ class MioServer {
   /// Single-use URLs for TCP data channels, keyed by connection id.
   final MioBlobTickets _tcpTickets = MioBlobTickets(ttl: const Duration(seconds: 30));
 
+  /// Single-use tickets for multiplexed binary data lanes.
+  final MioBlobTickets _dataTickets = MioBlobTickets(ttl: const Duration(seconds: 30));
+
   /// WebSocket URL that carries one TCP connection's bytes.
   ///
   /// The ticket is single-use and short-lived: it is redeemed by the upgrade
@@ -75,6 +79,19 @@ class MioServer {
       port: port,
       path: '/__mio__/tcp',
       queryParameters: <String, String>{'id': id, 'ticket': ticket},
+    ).toString();
+  }
+
+  /// Opens one multiplexed binary lane. A lane URL is single-use and bound to
+  /// the lane name, so it cannot be replayed for another lane.
+  String dataChannelUrl(String lane) {
+    final ticket = _dataTickets.mint(lane);
+    return Uri(
+      scheme: 'ws',
+      host: host,
+      port: port,
+      path: '/__mio__/data',
+      queryParameters: <String, String>{'ticket': ticket, 'lane': lane},
     ).toString();
   }
 
@@ -127,6 +144,8 @@ class MioServer {
       _devOrigin = Uri.parse(devUrl!).origin;
     }
     api.bindEventSink(_broadcast);
+    api.bindDataNotifier(_notify);
+    api.bindDataUrlFactory(dataChannelUrl);
     api.bindBlobUrlFactory(blobTicketUrl);
     api.bindTcpUrlFactory(tcpChannelUrl);
     _subscription = _server!.listen(
@@ -155,11 +174,17 @@ class MioServer {
       await socket.close();
     }
     _sockets.clear();
+    for (final socket in _dataSockets.toList()) {
+      await socket.close();
+    }
+    _dataSockets.clear();
     await _subscription?.cancel();
     _subscription = null;
     await _server?.close(force: true);
     _server = null;
     api.bindEventSink(null);
+    api.bindDataNotifier(null);
+    api.bindDataUrlFactory(null);
     api.bindBlobUrlFactory(null);
     api.bindTcpUrlFactory(null);
   }
@@ -194,6 +219,10 @@ class MioServer {
       }
       if (path == '/__mio__/tcp') {
         await _handleTcp(request);
+        return;
+      }
+      if (path == '/__mio__/data') {
+        await _handleData(request);
         return;
       }
 
@@ -507,6 +536,66 @@ class MioServer {
     }
   }
 
+  /// Upgrades one authenticated, single-use ticket into a multiplexed data
+  /// WebSocket. The socket only carries binary DATA / END frames; channel
+  /// lifecycle, credit and errors stay on the control WebSocket.
+  Future<void> _handleData(HttpRequest request) async {
+    final origin = request.headers.value('origin');
+    if (origin == null || !_originAllowed(origin)) {
+      await _forbidden(request);
+      return;
+    }
+    final upgrade = request.headers.value('upgrade');
+    if (upgrade == null || upgrade.toLowerCase() != 'websocket') {
+      request.response.statusCode = HttpStatus.badRequest;
+      request.response.headers.contentType = ContentType.text;
+      request.response.write('Expected a WebSocket upgrade');
+      await request.response.close();
+      return;
+    }
+    final ticket = request.uri.queryParameters['ticket'];
+    final lane = request.uri.queryParameters['lane'];
+    if (ticket == null || lane == null) {
+      await _forbidden(request);
+      return;
+    }
+    final bound = _dataTickets.consume(ticket);
+    if (bound == null || bound != lane) {
+      await _forbidden(request);
+      return;
+    }
+    final WebSocket socket;
+    try {
+      socket = await WebSocketTransformer.upgrade(request);
+    } on Object {
+      // The page gave up mid-handshake.
+      return;
+    }
+    final handle = api.data.attachLane(lane, socket.add);
+    _dataSockets.add(socket);
+    unawaited(() async {
+      try {
+        await for (final data in socket) {
+          if (data is String) {
+            await socket.close(WebSocketStatus.unsupportedData, 'Binary frames only');
+            break;
+          }
+          try {
+            api.data.handleFrame(lane, data);
+          } on FormatException catch (error) {
+            await socket.close(WebSocketStatus.protocolError, error.message);
+            break;
+          }
+        }
+      } catch (error, stack) {
+        stderr.writeln('Mio data socket error: $error\n$stack');
+      } finally {
+        _dataSockets.remove(socket);
+        handle.detach();
+      }
+    }());
+  }
+
   /// Issues the bridge cookie and hands the WebView on to the page.
   ///
   /// The cookie is deliberately not `HttpOnly`: `bootstrap.js` reads the token
@@ -666,6 +755,20 @@ class MioServer {
       if (socket.readyState == WebSocket.open) {
         socket.add(payload);
       }
+    }
+  }
+
+  /// Sends a small transport-control notification on every control socket.
+  /// These messages deliberately have no JSON-RPC id and are not exposed as
+  /// public Mio events.
+  void _notify(String method, Map<String, Object?> params) {
+    final payload = jsonEncode({
+      'jsonrpc': '2.0',
+      'method': method,
+      'params': params,
+    });
+    for (final socket in _sockets.toList()) {
+      if (socket.readyState == WebSocket.open) socket.add(payload);
     }
   }
 

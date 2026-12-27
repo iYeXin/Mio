@@ -2,7 +2,12 @@
 // the runtime also injects this file before the app bundle; the bootstrap
 // guards against double installation.
 import "../bootstrap.js";
-import type { BridgeState, MioBridge, MioEnvironment } from "./types.js";
+import type {
+  BridgeState,
+  MioBridge,
+  MioDataChannelHandle,
+  MioEnvironment,
+} from "./types.js";
 import {
   BlobClient,
   type MioBlobError,
@@ -25,7 +30,7 @@ export type {
 } from "./tcp.js";
 
 /** Bridge contract version implemented by this package; mirrors the shell. */
-export const MIO_API_VERSION = "2.1.0";
+export const MIO_API_VERSION = "3.0.0";
 
 export type {
   BridgeState,
@@ -47,8 +52,14 @@ export interface AppFeatures {
   media: boolean;
   /** Android foreground service, enabled by the app's config. */
   foreground: boolean;
+  /** System picture-in-picture primitive is available (Android). */
+  pip: boolean;
+  /** Bluetooth Low Energy API is available (Android, Windows). */
+  bluetooth: boolean;
   /** Raw TCP connections (`tcp.*`). */
   tcp: boolean;
+  /** Multiplexed binary channels for process pipes, HTTP bodies and file streams. */
+  dataPlane: boolean;
   /** Windows tray icon. */
   tray: boolean;
   /** System share sheet. */
@@ -68,6 +79,8 @@ export type FeatureName = keyof AppFeatures;
  */
 export interface MioCapabilityGraph {
   notifications?: boolean;
+  microphone?: boolean;
+  bluetooth?: boolean;
   media?: {
     read?: Array<"images" | "video">;
     save?: boolean;
@@ -484,13 +497,287 @@ async function invoke<T>(
   return await bridge.invoke<T>(method, params, options);
 }
 
-async function subscribeProcessStream(
-  name: "process.stdout" | "process.stderr",
-  handler: (chunk: ProcessChunk) => void,
-): Promise<() => void> {
-  return await Mio.on(name, (data) => {
-    const event = data as { id: string; pid: number; data: string };
-    handler({ id: event.id, pid: event.pid, bytes: fromBase64(event.data) });
+// ---------------------------------------------------------- data channels
+//
+// High-level wrappers never expose transport framing. They adapt standard Web
+// streams to the credit-based channels owned by bootstraps' data plane. A
+// credit is released when the reader pulls the next chunk (or a callback
+// resolves), not merely when bytes arrive in JavaScript.
+
+const DATA_WINDOW_BYTES = 256 * 1024;
+const DATA_CHUNK_BYTES = 64 * 1024;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+type BodyChunk = Uint8Array | ArrayBuffer | ArrayBufferView | string;
+export type HttpBody =
+  | BodyChunk
+  | Blob
+  | ReadableStream<Uint8Array>
+  | AsyncIterable<BodyChunk>;
+
+function channelError(code: string, message: string): Error {
+  const error = new Error(message);
+  error.name = "MioError";
+  (error as Error & { code?: string }).code = code;
+  return error;
+}
+
+function asBytes(value: BodyChunk): Uint8Array {
+  if (typeof value === "string") return textEncoder.encode(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
+
+async function* bodyChunks(body: HttpBody | null | undefined): AsyncGenerator<Uint8Array> {
+  if (body === null || body === undefined) return;
+  if (typeof body === "string" || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    const bytes = asBytes(body);
+    if (bytes.byteLength) yield bytes;
+    return;
+  }
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    yield* bodyChunks(body.stream());
+    return;
+  }
+  if (typeof (body as ReadableStream<Uint8Array>).getReader === "function") {
+    const reader = (body as ReadableStream<Uint8Array>).getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) yield value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return;
+  }
+  if (typeof (body as AsyncIterable<BodyChunk>)[Symbol.asyncIterator] === "function") {
+    for await (const chunk of body as AsyncIterable<BodyChunk>) {
+      const bytes = asBytes(chunk);
+      if (bytes.byteLength) yield bytes;
+    }
+    return;
+  }
+  throw new TypeError("Unsupported body type");
+}
+
+function concatBytes(chunks: Uint8Array[], total: number): Uint8Array {
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
+async function collectReadable(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return concatBytes(chunks, total);
+}
+
+async function openReadableChannel(
+  id: number,
+  lane: "interactive" | "bulk",
+  windowBytes = DATA_WINDOW_BYTES,
+): Promise<{ channel: MioDataChannelHandle; stream: ReadableStream<Uint8Array> }> {
+  const bridge = await getMio();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let releaseCredit: (() => void) | null = null;
+  let handle: MioDataChannelHandle | undefined;
+  let closed = false;
+  const highWaterMark = Math.max(1, Math.floor(windowBytes / DATA_CHUNK_BYTES));
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controllerValue) {
+        controller = controllerValue;
+      },
+      pull() {
+        if (releaseCredit) {
+          const release = releaseCredit;
+          releaseCredit = null;
+          release();
+        }
+      },
+      cancel(reason) {
+        closed = true;
+        handle?.abort(reason instanceof Error ? reason.message : String(reason ?? "cancelled"));
+        if (releaseCredit) {
+          const release = releaseCredit;
+          releaseCredit = null;
+          release();
+        }
+      },
+    },
+    { highWaterMark },
+  );
+
+  handle = await bridge.channels.attach({
+    id,
+    lane,
+    direction: "read",
+    windowBytes,
+    onData(chunk) {
+      if (closed) return;
+      try {
+        controller.enqueue(chunk);
+      } catch {
+        handle?.abort("stream consumer failed");
+        return;
+      }
+      // When the bounded ReadableStream is full, hold the credit until the
+      // consumer pulls again. This is the backpressure that reaches the shell.
+      if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+        return new Promise<void>((resolve) => {
+          releaseCredit = resolve;
+        });
+      }
+    },
+    onFinish() {
+      if (closed) return;
+      closed = true;
+      try {
+        controller.close();
+      } catch {
+        // The reader may already have cancelled.
+      }
+    },
+    onReset(reason) {
+      if (closed) return;
+      closed = true;
+      try {
+        controller.error(channelError("CHANNEL_RESET", `Data channel reset: ${reason}`));
+      } catch {
+        // The reader may already have cancelled.
+      }
+      if (releaseCredit) {
+        const release = releaseCredit;
+        releaseCredit = null;
+        release();
+      }
+    },
+  });
+  return { channel: handle, stream };
+}
+
+async function openWritableChannel(
+  id: number,
+  lane: "interactive" | "bulk",
+  windowBytes = DATA_WINDOW_BYTES,
+): Promise<MioDataChannelHandle> {
+  const bridge = await getMio();
+  return await bridge.channels.attach({
+    id,
+    lane,
+    direction: "write",
+    windowBytes,
+  });
+}
+
+async function writeBodyToChannel(
+  handle: MioDataChannelHandle,
+  body: HttpBody | null | undefined,
+): Promise<void> {
+  try {
+    for await (const chunk of bodyChunks(body)) {
+      await handle.write(chunk);
+    }
+    await handle.finish();
+  } catch (error) {
+    handle.abort(error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+}
+
+async function pipeReadableToChannel(
+  source: ReadableStream<Uint8Array>,
+  target: MioDataChannelHandle,
+): Promise<void> {
+  const reader = source.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength) await target.write(value);
+    }
+    await target.finish();
+  } catch (error) {
+    target.abort(error instanceof Error ? error.message : String(error));
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface ProcessStdin {
+  /** Writes bytes with credit-based backpressure. Strings are UTF-8 encoded. */
+  write(data: Uint8Array | ArrayBuffer | string): Promise<void>;
+  /** Half-closes stdin and waits until the shell has consumed the final byte. */
+  close(): Promise<void>;
+  /** Abandons the stream and releases its window. */
+  abort(reason?: string): void;
+}
+
+export interface ProcessHandle extends ProcessInfo {
+  /** Ordered raw stdout bytes; chunk boundaries carry no meaning. */
+  stdout: ReadableStream<Uint8Array>;
+  /** Ordered raw stderr bytes. */
+  stderr: ReadableStream<Uint8Array>;
+  stdin: ProcessStdin;
+  /** Resolves with the exit event, including events that beat the spawn reply. */
+  exited: Promise<ProcessExitEvent>;
+  kill(signal?: "term" | "kill"): Promise<{ id: string; pid: number; killed: boolean }>;
+}
+
+const processExitWaiters = new Map<string, Array<(event: ProcessExitEvent) => void>>();
+const bufferedProcessExits = new Map<string, ProcessExitEvent>();
+let processExitBridge: Promise<() => void> | undefined;
+
+function ensureProcessExitBridge(): Promise<() => void> {
+  if (!processExitBridge) {
+    processExitBridge = Mio.on("process.exit", (event) => {
+      const waiting = processExitWaiters.get(event.id);
+      if (waiting) {
+        processExitWaiters.delete(event.id);
+        for (const resolve of waiting) resolve(event);
+        return;
+      }
+      // A very short-lived process can exit before the spawn RPC reply is
+      // processed. Keep a bounded record so ProcessHandle.exited never misses it.
+      if (bufferedProcessExits.size >= 64) {
+        const oldest = bufferedProcessExits.keys().next().value;
+        if (oldest !== undefined) bufferedProcessExits.delete(oldest);
+      }
+      bufferedProcessExits.set(event.id, event);
+    });
+  }
+  return processExitBridge;
+}
+
+function waitForProcessExit(id: string): Promise<ProcessExitEvent> {
+  const early = bufferedProcessExits.get(id);
+  if (early) {
+    bufferedProcessExits.delete(id);
+    return Promise.resolve(early);
+  }
+  return new Promise((resolve) => {
+    const waiting = processExitWaiters.get(id) ?? [];
+    waiting.push(resolve);
+    processExitWaiters.set(id, waiting);
   });
 }
 
@@ -567,14 +854,43 @@ export const nativeApi = {
  * never shadows the global `process`.
  */
 export const processApi = {
-  spawn: (options: ProcessSpawnOptions): Promise<ProcessInfo> =>
-    invoke("process.spawn", { ...options }),
-
-  /** Sends bytes to the child's stdin. Strings are encoded as UTF-8. */
-  write: (id: string, data: Uint8Array | ArrayBuffer | string): Promise<void> =>
-    invoke("process.write", { id, data: toBase64(data) }),
-
-  closeStdin: (id: string): Promise<void> => invoke("process.closeStdin", { id }),
+  /**
+   * Starts a process and returns its stdio as standard Web streams. stdout and
+   * stderr are ordered raw bytes; stdin writes are credit-controlled. Use
+   * `exited` (or `onExit`) for lifecycle metadata instead of reading a log.
+   */
+  spawn: async (options: ProcessSpawnOptions): Promise<ProcessHandle> => {
+    await ensureProcessExitBridge();
+    const info = await invoke<
+      ProcessInfo & { channels: { stdin: number; stdout: number; stderr: number } }
+    >("process.spawn", { ...options });
+    const exited = waitForProcessExit(info.id);
+    try {
+      const [stdout, stderr, stdin] = await Promise.all([
+        openReadableChannel(info.channels.stdout, "interactive"),
+        openReadableChannel(info.channels.stderr, "interactive"),
+        openWritableChannel(info.channels.stdin, "interactive"),
+      ]);
+      return {
+        id: info.id,
+        pid: info.pid,
+        executable: info.executable,
+        cwd: info.cwd,
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        stdin: {
+          write: (data) => stdin.write(data),
+          close: () => stdin.finish(),
+          abort: (reason) => stdin.abort(reason),
+        },
+        exited,
+        kill: (signal = "term") => invoke("process.kill", { id: info.id, signal }),
+      };
+    } catch (error) {
+      void invoke("process.kill", { id: info.id }).catch(() => {});
+      throw error;
+    }
+  },
 
   /** SIGTERM, escalating to SIGKILL after five seconds. */
   kill: (
@@ -617,13 +933,6 @@ export const processApi = {
   /** Arguments the application itself was started with. */
   args: (): Promise<{ args: string[] }> => invoke("process.args"),
 
-  /** stdout chunks; concatenate `bytes` — chunk boundaries are arbitrary. */
-  onStdout: (handler: (chunk: ProcessChunk) => void): Promise<() => void> =>
-    subscribeProcessStream("process.stdout", handler),
-
-  onStderr: (handler: (chunk: ProcessChunk) => void): Promise<() => void> =>
-    subscribeProcessStream("process.stderr", handler),
-
   onExit: (handler: (event: ProcessExitEvent) => void): Promise<() => void> =>
     Mio.on("process.exit", (data) => handler(data as ProcessExitEvent)),
 
@@ -646,8 +955,6 @@ export interface MioEventMap {
   "app.systemBars": SystemBarsState;
   "native.loaded": NativeHandle;
   "native.event": NativeEvent;
-  "process.stdout": { id: string; pid: number; data: string };
-  "process.stderr": { id: string; pid: number; data: string };
   "process.exit": ProcessExitEvent;
   "process.error": { id: string; pid: number; stream: string; message: string };
   "http.request": {
@@ -657,13 +964,31 @@ export interface MioEventMap {
     query: string;
     headers: Record<string, string | string[]>;
     remote: string;
-    bodyBase64: string;
+    /** Receive-side channel for the request body. */
+    bodyChannel: number;
+    maxBodyBytes: number;
   };
   "http.progress": HttpProgress;
   "window.state": WindowState;
   "tray.click": { button: "left" | "right" };
   "tray.menu": { id: string; label?: string };
   "notify.denied": { id: number };
+  "pip.state": PipStateEvent;
+  "pip.action": PipActionEvent;
+  "pip.error": { code?: string; message: string };
+  "ble.adapterState": { state: BleAdapterState };
+  "ble.scanResult": BleScanResult;
+  "ble.scanState": { scanning: boolean };
+  "ble.connection": BleConnectionEvent;
+  "ble.value": {
+    id: string;
+    service?: string;
+    characteristic?: string;
+    instanceId?: number;
+    value?: string;
+    error?: string;
+  };
+  "ble.error": { message: string };
 }
 
 // The `string` overload keeps code that forwards a dynamic event name compiling;
@@ -838,16 +1163,54 @@ async function blobTicketUrl(path: string): Promise<string> {
   }
 }
 
-export const fs = {
-  readText: (path: string): Promise<string> => invoke("fs.readText", { path }),
-  writeText: (path: string, text: string): Promise<void> =>
-    invoke("fs.writeText", { path, text }),
-  appendText: (path: string, text: string): Promise<void> =>
-    invoke("fs.appendText", { path, text }),
+async function openSandboxFileReadable(
+  path: string,
+  offset = 0,
+  length?: number,
+): Promise<{ channel: MioDataChannelHandle; stream: ReadableStream<Uint8Array> }> {
+  const info = await invoke<{ channel: number; lane: "bulk" }>("fs.openReadChannel", {
+    path,
+    offset,
+    ...(length === undefined ? {} : { length }),
+  });
+  return await openReadableChannel(info.channel, info.lane);
+}
 
-  // Binary reads and writes go through the HTTP blob endpoint: it streams,
-  // supports `Range`, and lets the page use the standard web types. The JSON
-  // methods above stay for small text, where one round trip beats two.
+async function writeSandboxText(path: string, text: string, append = false): Promise<void> {
+  const info = await invoke<{ channel: number; lane: "bulk" }>("fs.openWriteChannel", {
+    path,
+    append,
+  });
+  const handle = await openWritableChannel(info.channel, info.lane);
+  await writeBodyToChannel(handle, text);
+}
+
+async function readSandboxText(path: string): Promise<string> {
+  const opened = await openSandboxFileReadable(path);
+  const bytes = await collectReadable(opened.stream);
+  try {
+    return textDecoder.decode(bytes);
+  } catch (error) {
+    throw channelError(
+      "FS_ERROR",
+      `File is not valid UTF-8: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+export const fs = {
+  /**
+   * Text helpers are convenient wrappers over the same byte channels as
+   * `stream`/`save`: large files never enter a JSON-RPC message.
+   */
+  readText: (path: string): Promise<string> => readSandboxText(path),
+  writeText: (path: string, text: string): Promise<void> =>
+    writeSandboxText(path, text, false),
+  appendText: (path: string, text: string): Promise<void> =>
+    writeSandboxText(path, text, true),
+
+  // Binary reads and writes through the browser-facing blob endpoint: it
+  // streams, supports `Range`, and lets the page use standard web types.
   /** Opens a file for reading; resolves with a `Response` (`200` or `206`). */
   open: (path: string, options?: OpenOptions): Promise<Response> =>
     blobs.open(path, options),
@@ -1044,6 +1407,35 @@ export interface HttpProgress {
   ratio: number | null;
 }
 
+export interface HttpServerRequest {
+  id: string;
+  method: string;
+  path: string;
+  query: string;
+  headers: Record<string, string | string[]>;
+  remote: string;
+}
+
+export interface HttpResponseInit {
+  status?: number;
+  headers?: Record<string, string>;
+  /** String, byte buffer, Blob, ReadableStream or async iterable. */
+  body?: HttpBody | null;
+  /** Sandbox file streamed as the body; wins over `body`. */
+  bodyFile?: string;
+}
+
+function httpRequestMeta(request: MioEventMap["http.request"]): HttpServerRequest {
+  return {
+    id: request.id,
+    method: request.method,
+    path: request.path,
+    query: request.query,
+    headers: request.headers,
+    remote: request.remote,
+  };
+}
+
 /**
  * Requests and a local HTTP server, backed by Dart instead of `fetch()`:
  * no CORS, any method, proxy support, and file-to-file streaming for bodies.
@@ -1092,53 +1484,96 @@ export const http = {
 
   stop: (): Promise<{ stopped: boolean }> => invoke("http.stop"),
 
-  respond: (
-    id: string,
-    response: {
-      status?: number;
-      headers?: Record<string, string>;
-      /** UTF-8 body. */
-      body?: string;
-      /** Sandbox path sent as the body; wins over `body`. */
-      bodyFile?: string;
-    },
-  ): Promise<void> => invoke("http.respond", { id, ...response }),
+  /**
+   * Begins a streamed response. Bodies travel through a dedicated binary
+   * channel; `status` and `headers` are the only response metadata on the
+   * control WebSocket.
+   */
+  respond: async (id: string, response: HttpResponseInit): Promise<void> => {
+    const began = await invoke<{ channel: number; lane: "bulk" }>("http.beginResponse", {
+      id,
+      status: response.status ?? 200,
+      headers: response.headers ?? {},
+    });
+    const channel = await openWritableChannel(began.channel, began.lane);
+    try {
+      if (response.bodyFile !== undefined) {
+        const source = await openSandboxFileReadable(response.bodyFile);
+        try {
+          await pipeReadableToChannel(source.stream, channel);
+        } catch (error) {
+          source.channel.abort(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      } else {
+        await writeBodyToChannel(channel, response.body);
+      }
+    } catch (error) {
+      channel.abort(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+  },
 
   /**
-   * Routes incoming requests to `handler` and answers them automatically.
-   * Returning nothing sends `204 No Content`; a thrown error sends `500`.
+   * Buffered request handler: the request body streams into the page over a
+   * binary channel and is collected here into a `Uint8Array`. Returning nothing
+   * sends `204`; a thrown error sends `500`.
+   *
+   * Use `onRequestStream` when the request body should be consumed
+   * incrementally instead of buffered in the page.
    */
   async onRequest(
-    handler: (request: {
-      id: string;
-      method: string;
-      path: string;
-      query: string;
-      headers: Record<string, string | string[]>;
-      remote: string;
-      body: Uint8Array;
-    }) => { status?: number; headers?: Record<string, string>; body?: string } | void
-      | Promise<{ status?: number; headers?: Record<string, string>; body?: string } | void>,
+    handler: (request: HttpServerRequest & { body: Uint8Array }) =>
+      HttpResponseInit | void | Promise<HttpResponseInit | void>,
   ): Promise<() => void> {
     return await Mio.on("http.request", async (data) => {
-      const request = data as {
-        id: string;
-        method: string;
-        path: string;
-        query: string;
-        headers: Record<string, string | string[]>;
-        remote: string;
-        bodyBase64: string;
-      };
+      const request = data as MioEventMap["http.request"];
+      const meta = httpRequestMeta(request);
       try {
-        const response = await handler({ ...request, body: fromBase64(request.bodyBase64) });
+        const opened = await openReadableChannel(request.bodyChannel, "bulk");
+        const body = await collectReadable(opened.stream);
+        const response = await handler({ ...meta, body });
         await http.respond(request.id, response ?? { status: 204 });
       } catch (error) {
-        await http.respond(request.id, {
-          status: 500,
-          headers: { "content-type": "text/plain; charset=utf-8" },
-          body: error instanceof Error ? error.message : String(error),
-        });
+        await http
+          .respond(request.id, {
+            status: 500,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+            body: error instanceof Error ? error.message : String(error),
+          })
+          .catch(() => {});
+      }
+    });
+  },
+
+  /**
+   * Streaming request handler. `body` is a pull-driven `ReadableStream` backed
+   * by credit-based backpressure; the response body may be any `HttpBody`.
+   */
+  async onRequestStream(
+    handler: (request: HttpServerRequest & { body: ReadableStream<Uint8Array> }) =>
+      HttpResponseInit | void | Promise<HttpResponseInit | void>,
+  ): Promise<() => void> {
+    return await Mio.on("http.request", async (data) => {
+      const request = data as MioEventMap["http.request"];
+      const meta = httpRequestMeta(request);
+      let opened: { channel: MioDataChannelHandle; stream: ReadableStream<Uint8Array> } | undefined;
+      try {
+        opened = await openReadableChannel(request.bodyChannel, "bulk");
+        const response = await handler({ ...meta, body: opened.stream });
+        await http.respond(request.id, response ?? { status: 204 });
+      } catch (error) {
+        await http
+          .respond(request.id, {
+            status: 500,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+            body: error instanceof Error ? error.message : String(error),
+          })
+          .catch(() => {});
+      } finally {
+        if (opened && !opened.stream.locked) {
+          await opened.stream.cancel("request finished").catch(() => {});
+        }
       }
     });
   },
@@ -1260,6 +1695,7 @@ export const media = {
 /** Runtime permission names; the same names appear in `mio.config.json`. */
 export type PermissionName =
   | "notifications"
+  | "microphone"
   | "media.images"
   | "media.video"
   | "media.save";
@@ -1273,6 +1709,7 @@ export type PermissionName =
  */
 export type PermissionState =
   | "granted"
+  | "limited"
   | "denied"
   | "permanentlyDenied"
   | "notApplicable";
@@ -1337,11 +1774,663 @@ export const foreground = {
   start: (options?: {
     title?: string;
     text?: string;
-  }): Promise<{ running: boolean }> => invoke("foreground.start", options ?? {}),
+  }): Promise<{ running: boolean; requested?: boolean }> =>
+    invoke("foreground.start", options ?? {}),
   stop: (): Promise<{ running: boolean }> => invoke("foreground.stop"),
   /** `supported` is platform capability; `declared` is the app's config flag. */
   info: (): Promise<{ supported: boolean; declared: boolean; running: boolean }> =>
     invoke("foreground.info"),
+};
+
+// ------------------------------------------------------------ picture in picture
+
+export type PipFrameSource =
+  | CanvasImageSource
+  | ImageData
+  | MediaStream
+  | ArrayBuffer
+  | ArrayBufferView;
+
+export type PipControlLayout =
+  | "none"
+  | "media"
+  | "mediaOnlyPause"
+  | "mediaLive"
+  | "mediaWithSeek10";
+
+export type PipActionName =
+  | "play"
+  | "pause"
+  | "previous"
+  | "next"
+  | "live"
+  | "rewind"
+  | "forward";
+
+export interface PipStartOptions {
+  /** RGBA frame width; the page resizes canvas/video sources to this size. */
+  width: number;
+  height: number;
+  /** Frame rate used by the automatic source pump. Default 15. */
+  fps?: number;
+  /** System PiP window ratio; defaults to width:height. */
+  aspectRatio?: [number, number];
+  seamlessResize?: boolean;
+  /** System PiP action buttons; default "none". */
+  controls?: PipControlLayout;
+  /** Whether playback is currently running; selects play vs pause icon. */
+  playing?: boolean;
+  /**
+   * Optional continuous source. HTMLCanvasElement, HTMLVideoElement and
+   * MediaStream (for example `canvas.captureStream()`) are sampled at `fps`;
+   * omit it and call `session.writeFrame(frame)` manually.
+   */
+  source?: CanvasImageSource | MediaStream;
+  /** Called for asynchronous source-pump failures; manual writeFrame rejects. */
+  onError?: (error: Error) => void;
+}
+
+export interface PipStartInfo {
+  channel: number;
+  lane: "bulk";
+  width: number;
+  height: number;
+  fps: number;
+  frameBytes: number;
+  format: "rgba8888";
+  controls: PipControlLayout;
+  playing: boolean;
+}
+
+export interface PipUpdateOptions {
+  /** New PiP window ratio; applied live on Android 12+ and on next entry below. */
+  aspectRatio?: [number, number];
+  seamlessResize?: boolean;
+  controls?: PipControlLayout;
+  playing?: boolean;
+}
+
+export interface PipUpdateResult {
+  controls: PipControlLayout;
+  playing: boolean;
+  aspectRatio: [number, number];
+  seamlessResize: boolean;
+}
+
+export interface PipSession {
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly frameBytes: number;
+  /** Changes action buttons, play icon, ratio or resize behavior for this session. */
+  update(options: PipUpdateOptions): Promise<void>;
+  /** Writes one RGBA frame; canvas/video/ImageData sources are resized here. */
+  writeFrame(source: PipFrameSource): Promise<void>;
+  /** Stops automatic sampling, releases the frame channel and exits PiP. */
+  stop(): Promise<void>;
+}
+
+export interface PipInfo {
+  supported: boolean;
+  active: boolean;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  frameBytes: number | null;
+  aspectRatio: [number, number];
+  seamlessResize: boolean;
+  controls: PipControlLayout;
+  playing: boolean;
+}
+
+export interface PipStateEvent {
+  state: "entered" | "exited";
+  width: number | null;
+  height: number | null;
+}
+
+export interface PipActionEvent {
+  action: PipActionName;
+}
+
+function isMediaStreamSource(source: unknown): source is MediaStream {
+  return (
+    typeof source === "object" &&
+    source !== null &&
+    typeof (source as MediaStream).getVideoTracks === "function"
+  );
+}
+
+async function startPipSourcePump(
+  write: (source: CanvasImageSource) => Promise<void>,
+  source: CanvasImageSource | MediaStream,
+  fps: number,
+  onError?: (error: Error) => void,
+): Promise<() => void> {
+  let stopped = false;
+  let busy = false;
+  let video: HTMLVideoElement | null = null;
+  let target: CanvasImageSource;
+  if (isMediaStreamSource(source)) {
+    video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.style.cssText =
+      "position:fixed;left:-2px;top:-2px;width:1px;height:1px;opacity:0;pointer-events:none;";
+    video.srcObject = source;
+    document.body.appendChild(video);
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(
+        () => reject(channelError("PIP_SOURCE_TIMEOUT", "The media stream produced no video metadata")),
+        5000,
+      );
+      video!.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      video!.onerror = () => {
+        window.clearTimeout(timer);
+        reject(channelError("PIP_SOURCE_FAILED", "The media stream could not be decoded by <video>"));
+      };
+    });
+    try {
+      await video.play();
+    } catch {
+      // Muted autoplay normally succeeds; drawing still reports a useful error
+      // when the WebView really cannot play the stream.
+    }
+    target = video;
+  } else {
+    target = source;
+  }
+
+  const timer = window.setInterval(
+    () => {
+      if (stopped || busy) return;
+      busy = true;
+      void write(target)
+        .catch((error: unknown) => {
+          if (stopped) return;
+          onError?.(error instanceof Error ? error : new Error(String(error)));
+        })
+        .finally(() => {
+          busy = false;
+        });
+    },
+    Math.max(1, Math.round(1000 / fps)),
+  );
+  return () => {
+    stopped = true;
+    window.clearInterval(timer);
+    if (video) {
+      video.pause();
+      video.srcObject = null;
+      video.remove();
+    }
+  };
+}
+
+export const pip = {
+  /** Hardware/OS support; false on Windows until a native PiP implementation exists. */
+  supported: async (): Promise<boolean> =>
+    (await invoke<{ supported: boolean }>("pip.supported")).supported,
+
+  info: (): Promise<PipInfo> => invoke("pip.info"),
+
+  /**
+   * Enters system PiP with non-WebView content. Provide `source`
+   * (for example a canvas, video or `canvas.captureStream()`) or call
+   * `session.writeFrame(...)` for app-generated RGBA frames.
+   */
+  start: async (options: PipStartOptions): Promise<PipSession> => {
+    if (!Number.isInteger(options.width) || !Number.isInteger(options.height)) {
+      throw channelError("BAD_REQUEST", "pip.start width and height must be integers");
+    }
+    const fps = options.fps ?? 15;
+    if (!Number.isFinite(fps) || fps < 1 || fps > 60) {
+      throw channelError("BAD_REQUEST", "pip.start fps must be from 1 to 60");
+    }
+    const info = await invoke<PipStartInfo>("pip.start", {
+      width: options.width,
+      height: options.height,
+      fps,
+      ...(options.aspectRatio ? { aspectRatio: options.aspectRatio } : {}),
+      ...(options.seamlessResize !== undefined
+        ? { seamlessResize: options.seamlessResize }
+        : {}),
+      ...(options.controls !== undefined ? { controls: options.controls } : {}),
+      ...(options.playing !== undefined ? { playing: options.playing } : {}),
+    });
+    let channel: MioDataChannelHandle;
+    try {
+      channel = await openWritableChannel(info.channel, info.lane);
+    } catch (error) {
+      await invoke("pip.stop").catch(() => {});
+      throw error;
+    }
+    let targetCanvas: HTMLCanvasElement | null = null;
+    let targetContext: CanvasRenderingContext2D | null = null;
+    let stopped = false;
+    let stopPump: (() => void) | null = null;
+
+    const writeFrame = async (source: PipFrameSource): Promise<void> => {
+      if (stopped) throw channelError("PIP_STOPPED", "The PiP session has stopped");
+      if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+        const bytes =
+          source instanceof ArrayBuffer
+            ? new Uint8Array(source)
+            : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        if (bytes.byteLength !== info.frameBytes) {
+          throw channelError(
+            "BAD_REQUEST",
+            `PiP frame must be ${info.width}x${info.height} RGBA (${info.frameBytes} bytes)`,
+          );
+        }
+        await channel.write(bytes);
+        return;
+      }
+      if (!targetCanvas || !targetContext) {
+        targetCanvas = document.createElement("canvas");
+        targetCanvas.width = info.width;
+        targetCanvas.height = info.height;
+        const context = targetCanvas.getContext("2d", { willReadFrequently: true });
+        if (!context) throw channelError("PIP_FAILED", "Could not create the 2D frame canvas");
+        targetContext = context;
+      }
+      let drawable: CanvasImageSource = source as CanvasImageSource;
+      if (source instanceof ImageData) {
+        if (source.width === info.width && source.height === info.height) {
+          const bytes = new Uint8Array(
+            source.data.buffer,
+            source.data.byteOffset,
+            source.data.byteLength,
+          );
+          await channel.write(bytes);
+          return;
+        }
+        const temp = document.createElement("canvas");
+        temp.width = source.width;
+        temp.height = source.height;
+        const tempContext = temp.getContext("2d");
+        if (!tempContext) throw channelError("PIP_FAILED", "Could not prepare the ImageData frame");
+        tempContext.putImageData(source, 0, 0);
+        drawable = temp;
+      }
+      targetContext.clearRect(0, 0, info.width, info.height);
+      targetContext.drawImage(drawable, 0, 0, info.width, info.height);
+      const pixels = targetContext.getImageData(0, 0, info.width, info.height).data;
+      await channel.write(
+        new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength),
+      );
+    };
+
+    const session: PipSession = {
+      width: info.width,
+      height: info.height,
+      fps: info.fps,
+      frameBytes: info.frameBytes,
+      update: async (changes: PipUpdateOptions): Promise<void> => {
+        if (stopped) throw channelError("PIP_STOPPED", "The PiP session has stopped");
+        await invoke("pip.update", {
+          ...(changes.aspectRatio ? { aspectRatio: changes.aspectRatio } : {}),
+          ...(changes.seamlessResize !== undefined
+            ? { seamlessResize: changes.seamlessResize }
+            : {}),
+          ...(changes.controls !== undefined ? { controls: changes.controls } : {}),
+          ...(changes.playing !== undefined ? { playing: changes.playing } : {}),
+        });
+      },
+      writeFrame,
+      stop: async (): Promise<void> => {
+        if (stopped) return;
+        stopped = true;
+        stopPump?.();
+        channel.abort("PiP stopped");
+        await invoke("pip.stop");
+      },
+    };
+
+    if (options.source) {
+      try {
+        stopPump = await startPipSourcePump(
+          (source) => writeFrame(source),
+          options.source,
+          info.fps,
+          options.onError,
+        );
+      } catch (error) {
+        stopped = true;
+        channel.abort("PiP source failed");
+        await invoke("pip.stop").catch(() => {});
+        throw error;
+      }
+    }
+    return session;
+  },
+
+  /** Exits PiP and releases the frame channel. */
+  stop: async (): Promise<{ active: boolean }> => invoke("pip.stop"),
+
+  /**
+   * Updates PiP action buttons, the play/pause icon, aspect ratio or seamless
+   * resize for the prepared session. Ratio/seamless changes apply live on
+   * Android 12+ and on the next entry on older releases.
+   */
+  update: (options: PipUpdateOptions): Promise<PipUpdateResult> =>
+    invoke("pip.update", {
+      ...(options.aspectRatio ? { aspectRatio: options.aspectRatio } : {}),
+      ...(options.seamlessResize !== undefined
+        ? { seamlessResize: options.seamlessResize }
+        : {}),
+      ...(options.controls !== undefined ? { controls: options.controls } : {}),
+      ...(options.playing !== undefined ? { playing: options.playing } : {}),
+    }),
+
+  /** `started` means the system PiP window is active; it may be entered by the user gesture. */
+  onState: (handler: (event: PipStateEvent) => void): Promise<() => void> =>
+    Mio.on("pip.state", (data) => handler(data as PipStateEvent)),
+
+  /** System PiP action button taps (play, pause, previous, next, live, rewind, forward). */
+  onAction: (handler: (event: PipActionEvent) => void): Promise<() => void> =>
+    Mio.on("pip.action", (data) => handler(data as PipActionEvent)),
+
+  /** Frame decode/size errors reported by the shell, plus source-pump failures if wired. */
+  onError: (handler: (event: { code?: string; message: string }) => void): Promise<() => void> =>
+    Mio.on("pip.error", (data) => handler(data as { code?: string; message: string })),
+};
+
+// ------------------------------------------------------------------ bluetooth
+
+export type BleAdapterState =
+  | "unknown"
+  | "unsupported"
+  | "unauthorized"
+  | "turningOn"
+  | "turningOff"
+  | "turnedOff"
+  | "turnedOn";
+
+export interface BleScanResult {
+  id: string;
+  name: string;
+  rssi: number;
+  connectable: boolean;
+  services: string[];
+  manufacturerData: Array<{ companyId: number; data: Uint8Array }>;
+  serviceData: Array<{ service: string; data: Uint8Array }>;
+  txPower: number | null;
+  timeStamp: string;
+}
+
+export interface BleScanOptions {
+  /** Only advertise these service UUIDs (empty means no filter). */
+  services?: string[];
+  /** Only advertise these local names (empty means no filter). */
+  names?: string[];
+  /** Scan stops after this delay; omit to scan until `stopScan`. */
+  timeoutMs?: number;
+  /** Report RSSI/name updates for a device already in the result set. */
+  continuousUpdates?: boolean;
+}
+
+export interface BleDeviceInfo {
+  id: string;
+  name: string;
+}
+
+export interface BleConnectOptions {
+  /**
+   * flutter_blue_plus 2.x license choice. "commercial" requires a paid
+   * license from the plugin author; the framework does not decide for you.
+   */
+  license: "nonprofit" | "commercial";
+  timeoutMs?: number;
+  mtu?: number;
+}
+
+export interface BleCharacteristicProperties {
+  read: boolean;
+  write: boolean;
+  writeWithoutResponse: boolean;
+  notify: boolean;
+  indicate: boolean;
+}
+
+export interface BleCharacteristicInfo {
+  uuid: string;
+  instanceId: number;
+  properties: BleCharacteristicProperties;
+  descriptors: Array<{ uuid: string }>;
+}
+
+export interface BleServiceInfo {
+  uuid: string;
+  primary: boolean;
+  characteristics: BleCharacteristicInfo[];
+}
+
+export interface BleDiscovery {
+  id: string;
+  services: BleServiceInfo[];
+}
+
+export interface BleValueEvent {
+  id: string;
+  service: string;
+  characteristic: string;
+  instanceId: number;
+  value: Uint8Array;
+}
+
+export interface BleConnectionEvent {
+  id: string;
+  state?: "connected" | "disconnected";
+  error?: string;
+}
+
+export interface BleWriteOptions {
+  /** Default false: wait for the write acknowledgement. */
+  withoutResponse?: boolean;
+  /** With-response writes may exceed the MTU (up to 512 bytes). */
+  allowLongWrite?: boolean;
+}
+
+function bleScanResultFromWire(raw: unknown): BleScanResult {
+  const entry = raw as {
+    id: string;
+    name?: string;
+    rssi?: number;
+    connectable?: boolean;
+    services?: string[];
+    manufacturerData?: Array<{ companyId: number; data: string }>;
+    serviceData?: Array<{ service: string; data: string }>;
+    txPower?: number | null;
+    timeStamp?: string;
+  };
+  return {
+    id: entry.id,
+    name: entry.name ?? "",
+    rssi: entry.rssi ?? 0,
+    connectable: entry.connectable ?? false,
+    services: entry.services ?? [],
+    manufacturerData: (entry.manufacturerData ?? []).map((item) => ({
+      companyId: item.companyId,
+      data: fromBase64(item.data),
+    })),
+    serviceData: (entry.serviceData ?? []).map((item) => ({
+      service: item.service,
+      data: fromBase64(item.data),
+    })),
+    txPower: entry.txPower ?? null,
+    timeStamp: entry.timeStamp ?? "",
+  };
+}
+
+export const ble = {
+  /** Whether this device/platform can run BLE at all. */
+  supported: async (): Promise<boolean> =>
+    ((await invoke("ble.supported")) as { supported: boolean }).supported,
+
+  info: (): Promise<{
+    supported: boolean;
+    state: BleAdapterState;
+    scanning: boolean;
+  }> => invoke("ble.info"),
+
+  /**
+   * Starts a BLE scan. Results arrive as `ble.scanResult`; `ble.devices()`
+   * returns the buffered set. A new scan clears the previous client buffer.
+   */
+  startScan: (options: BleScanOptions = {}): Promise<{ started: boolean }> =>
+    invoke("ble.startScan", {
+      services: options.services ?? [],
+      names: options.names ?? [],
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.continuousUpdates !== undefined
+        ? { continuousUpdates: options.continuousUpdates }
+        : {}),
+    }),
+
+  stopScan: (): Promise<{ stopped: boolean }> => invoke("ble.stopScan"),
+
+  /** Devices seen by the current/last scan, keyed by id. */
+  devices: async (): Promise<BleScanResult[]> => {
+    const list = (await invoke("ble.devices")) as unknown[];
+    return list.map(bleScanResultFromWire);
+  },
+
+  connected: (): Promise<BleDeviceInfo[]> => invoke("ble.connected"),
+
+  /**
+   * Connects to a scanned device. `license` is required because
+   * flutter_blue_plus 2.x distinguishes nonprofit and commercial use.
+   */
+  connect: (
+    id: string,
+    options: BleConnectOptions,
+  ): Promise<{ id: string; connected: boolean }> =>
+    invoke("ble.connect", {
+      id,
+      license: options.license,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.mtu !== undefined ? { mtu: options.mtu } : {}),
+    }),
+
+  disconnect: (
+    id: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ id: string; connected: boolean }> =>
+    invoke("ble.disconnect", {
+      id,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    }),
+
+  /** Discovers GATT services, characteristics, properties and descriptors. */
+  discover: (id: string): Promise<BleDiscovery> => invoke("ble.discover", { id }),
+
+  read: async (
+    id: string,
+    service: string,
+    characteristic: string,
+    options: { instanceId?: number } = {},
+  ): Promise<Uint8Array> => {
+    const result = (await invoke("ble.read", {
+      id,
+      service,
+      characteristic,
+      instanceId: options.instanceId ?? 0,
+    })) as { value: string };
+    return fromBase64(result.value);
+  },
+
+  write: (
+    id: string,
+    service: string,
+    characteristic: string,
+    data: Uint8Array | ArrayBuffer | string,
+    options: BleWriteOptions & { instanceId?: number } = {},
+  ): Promise<{ written: boolean }> =>
+    invoke("ble.write", {
+      id,
+      service,
+      characteristic,
+      instanceId: options.instanceId ?? 0,
+      data: toBase64(data),
+      ...(options.withoutResponse !== undefined
+        ? { withoutResponse: options.withoutResponse }
+        : {}),
+      ...(options.allowLongWrite !== undefined
+        ? { allowLongWrite: options.allowLongWrite }
+        : {}),
+    }),
+
+  /**
+   * Enables/disables notifications or indications. Enabled values arrive as
+   * `ble.value` with a `Uint8Array`. Identical UUID pairs can be disambiguated
+   * with `instanceId` from `discover()`.
+   */
+  setNotify: (
+    id: string,
+    service: string,
+    characteristic: string,
+    enabled: boolean,
+    options: { instanceId?: number } = {},
+  ): Promise<{ enabled: boolean }> =>
+    invoke("ble.setNotify", {
+      id,
+      service,
+      characteristic,
+      enabled,
+      instanceId: options.instanceId ?? 0,
+    }),
+
+  /** Android: negotiates a larger ATT MTU (23–517); returns the negotiated value. */
+  requestMtu: (id: string, mtu: number): Promise<{ mtu: number }> =>
+    invoke("ble.requestMtu", { id, mtu }),
+
+  /** Reads the signal strength of an already-connected device. */
+  readRssi: (id: string): Promise<{ rssi: number }> => invoke("ble.readRssi", { id }),
+
+  onAdapterState: (handler: (state: BleAdapterState) => void): Promise<() => void> =>
+    Mio.on("ble.adapterState", (data) =>
+      handler((data as { state: BleAdapterState }).state),
+    ),
+
+  onScanResult: (handler: (result: BleScanResult) => void): Promise<() => void> =>
+    Mio.on("ble.scanResult", (data) => handler(bleScanResultFromWire(data))),
+
+  onScanState: (handler: (scanning: boolean) => void): Promise<() => void> =>
+    Mio.on("ble.scanState", (data) =>
+      handler((data as { scanning: boolean }).scanning),
+    ),
+
+  onConnection: (handler: (event: BleConnectionEvent) => void): Promise<() => void> =>
+    Mio.on("ble.connection", (data) => handler(data as BleConnectionEvent)),
+
+  onValue: (handler: (event: BleValueEvent) => void): Promise<() => void> =>
+    Mio.on("ble.value", (data) => {
+      const entry = data as {
+        id: string;
+        service?: string;
+        characteristic?: string;
+        instanceId?: number;
+        value?: string;
+        error?: string;
+      };
+      if (entry.error !== undefined || entry.value === undefined) return;
+      handler({
+        id: entry.id,
+        service: entry.service ?? "",
+        characteristic: entry.characteristic ?? "",
+        instanceId: entry.instanceId ?? 0,
+        value: fromBase64(entry.value),
+      });
+    }),
+
+  /** Stream errors that are not tied to a single request (e.g. scan failures). */
+  onError: (handler: (message: string) => void): Promise<() => void> =>
+    Mio.on("ble.error", (data) => handler((data as { message: string }).message)),
 };
 
 export interface TrayMenuItem {

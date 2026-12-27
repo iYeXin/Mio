@@ -195,16 +195,16 @@ class MioDeviceApi {
   }
 
   Future<Object?> _foregroundStart(Map<String, dynamic> params) async {
-    if (!manifest.foregroundService) {
-      throw MioApiException(
-        'FORBIDDEN',
-        'The app did not declare android.foregroundService in mio.config.json',
-      );
-    }
     if (platformName != 'android') {
       throw MioApiException(
         'UNSUPPORTED',
         'foreground.start is only available on Android',
+      );
+    }
+    if (!manifest.foregroundService) {
+      throw MioApiException(
+        'FORBIDDEN',
+        'The app did not declare android.foregroundService in mio.config.json',
       );
     }
     try {
@@ -213,6 +213,7 @@ class MioDeviceApi {
         {
           'title': _string(params, 'title') ?? manifest.name,
           'text': _string(params, 'text') ?? 'Running in the background',
+          'type': manifest.foregroundType,
         },
       );
       return <String, Object?>{'running': result?['running'] == true};

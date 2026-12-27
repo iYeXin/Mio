@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -10,6 +12,7 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import 'src/api.dart';
 import 'src/error_app.dart';
+import 'src/permissions.dart';
 import 'src/platform_android.dart';
 import 'src/runtime.dart';
 import 'src/splash.dart';
@@ -100,7 +103,31 @@ class _WebViewPageState extends State<_WebViewPage> with WidgetsBindingObserver 
     }
     if (!mounted) return;
 
-    final controller = WebViewController()
+    final controller = WebViewController(
+      onPermissionRequest: (request) async {
+        // Android WebView requires the host to answer getUserMedia permission
+        // requests in addition to holding RECORD_AUDIO. Only audio
+        // capture is supported; camera and other resources are denied.
+        final microphoneOnly = request.types.isNotEmpty &&
+            request.types.every((type) => type.name == 'microphone');
+        if (!microphoneOnly) {
+          await request.deny();
+          return;
+        }
+        try {
+          final state = await widget.runtime.api.permissions
+              .request(MioPermission.microphone);
+          if (state == PermissionState.granted) {
+            await request.grant();
+          } else {
+            await request.deny();
+          }
+        } on Object {
+          // A broken permission channel must not leave WebView waiting.
+          await request.deny();
+        }
+      },
+    )
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(_background)
       ..setNavigationDelegate(
@@ -220,29 +247,61 @@ class _WebViewPageState extends State<_WebViewPage> with WidgetsBindingObserver 
   @override
   Widget build(BuildContext context) {
     final controller = _controller;
-    return Scaffold(
-      backgroundColor: _background,
-      // The page lays itself out from `platform.viewport` (adjustNothing: the
-      // window never resizes for the IME). Without this, Scaffold still shrinks
-      // its body by MediaQuery.viewInsets on every IME animation frame, which
-      // resizes the WebView platform view each frame and is what made the page
-      // stutter when the keyboard opened.
-      resizeToAvoidBottomInset: false,
-      // Edge-to-edge: the page owns the whole window.
-      body: Stack(
-        children: [
-          if (controller != null) WebViewWidget(controller: controller),
-          if (_loading)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: MioSplash(
-                  manifest: widget.runtime.manifest,
-                  imageLight: widget.runtime.splashLight,
-                  imageDark: widget.runtime.splashDark,
+    final pip = widget.runtime.api.pip;
+    return ValueListenableBuilder<bool>(
+      valueListenable: pip.active,
+      builder: (context, pipActive, _) => Scaffold(
+        backgroundColor: _background,
+        // The page lays itself out from `platform.viewport` (adjustNothing: the
+        // window never resizes for the IME). Without this, Scaffold still shrinks
+        // its body by MediaQuery.viewInsets on every IME animation frame, which
+        // resizes the WebView platform view each frame and is what made the page
+        // stutter when the keyboard opened.
+        resizeToAvoidBottomInset: false,
+        // Edge-to-edge: the page owns the whole window.
+        body: Stack(
+          children: [
+            if (controller != null) WebViewWidget(controller: controller),
+            if (_loading)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: MioSplash(
+                    manifest: widget.runtime.manifest,
+                    imageLight: widget.runtime.splashLight,
+                    imageDark: widget.runtime.splashDark,
+                  ),
                 ),
               ),
-            ),
-        ],
+            if (pipActive) Positioned.fill(child: _PipSurface(pip.image)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Native-Flutter PiP content. It is painted above the WebView; the page keeps
+/// running underneath so canvas/video frame producers are not hidden or torn
+/// down merely because the system shrank the activity.
+class _PipSurface extends StatelessWidget {
+  const _PipSurface(this.image);
+
+  final ValueListenable<ui.Image?> image;
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: Colors.black,
+      child: ValueListenableBuilder<ui.Image?>(
+        valueListenable: image,
+        builder: (context, frame, _) {
+          if (frame == null) return const SizedBox.expand();
+          return RawImage(
+            image: frame,
+            fit: BoxFit.cover,
+            filterQuality: FilterQuality.medium,
+          );
+        },
       ),
     );
   }

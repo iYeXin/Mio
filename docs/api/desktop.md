@@ -42,26 +42,31 @@ Android 上 `windowApi` 返回 `supported: false`，动作调用抛 `UNSUPPORTED
 
 ## processApi（Windows）
 
-启动外部可执行文件并读写 stdio。除 Windows 外返回 `UNSUPPORTED`。
+启动外部可执行文件并读写 stdio。除 Windows 外返回 `UNSUPPORTED`。三个管道都是二进制
+数据通道上的标准 Web Streams，不经过 JSON 或 base64。
 
 ```ts
 import { processApi } from "@iyexin/mio-api";
 
 const child = await processApi.spawn({ path: "sidecar/helper.exe", args: ["--port", "0"] });
-await processApi.write(child.id, new TextEncoder().encode("ping\n"));
-await processApi.closeStdin(child.id);
-
-await processApi.onStdout(({ id, bytes }) => {
-  if (id === child.id) console.log(new TextDecoder().decode(bytes));
-});
-await processApi.onExit(({ id, code }) => console.log(id, "exited", code));
+const decoder = new TextDecoder();
+for await (const chunk of child.stdout) {
+  console.log(decoder.decode(chunk, { stream: true }));
+}
+await child.stdin.write("ping\n");
+await child.stdin.close();
+console.log(await child.exited);
 ```
 
 | 方法 | 返回 |
 |---|---|
-| `processApi.spawn({ path, args?, cwd?, env? })` | `{ id, pid, executable, cwd }` |
-| `processApi.write(id, data)` | `void`，`data` 可为 `Uint8Array` / `ArrayBuffer` / 字符串 |
-| `processApi.closeStdin(id)` | `void` |
+| `processApi.spawn({ path, args?, cwd?, env? })` | `ProcessHandle`：`{ id, pid, executable, cwd, stdout, stderr, stdin, exited, kill }` |
+| `child.stdin.write(data)` | `Promise<void>`，按 credit 写入；`data` 可为 `Uint8Array` / `ArrayBuffer` / 字符串 |
+| `child.stdin.close()` | `Promise<void>`，发送结束并等待壳消费完成 |
+| `child.stdin.abort(reason?)` | 取消流并释放窗口 |
+| `child.stdout` / `child.stderr` | `ReadableStream<Uint8Array>`；拉取驱动背压，块边界没有语义 |
+| `child.exited` | 进程退出后兑现的 `Promise`，包含 `code`、`signal` 等退出信息 |
+| `child.kill(signal?)` | 与 `processApi.kill(child.id, signal)` 等价 |
 | `processApi.kill(id, signal?)` | `{ id, pid, killed }`，`signal` 为 `"term"` 或 `"kill"` |
 | `processApi.list()` | `{ id, pid, executable }[]` |
 | `processApi.exec({ command?, path?, args?, cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })` | `{ code, pid, stdout, stderr, durationMs, truncated }` |
@@ -89,17 +94,17 @@ await processApi.exec({ path: "sidecar/tool.exe", args: ["--json"], stdin: "\n" 
 - 不经过 shell，`args` 以数组传给 `CreateProcess`；
 - `cwd` 默认是可执行文件所在目录，同样必须在允许目录内；
 - `env` 与父进程环境合并；
-- stdout/stderr 以 base64 分块推送，单块 ≤ 16 KB，块边界没有语义；
+- stdout/stderr 是数据通道上的原始字节流；壳只在页面授予的 credit 内读取管道，
+  页面拉取下一块后才归还窗口；
 - 并发上限 32 个侧车进程；
-- `write` 排队写入，不阻塞 RPC；
+- `stdin` 写入串行且受 credit 控制；`close()` 等壳完成消费后才结束；
 - `kill` 先发 SIGTERM，5 秒未退出再发 SIGKILL（Windows 上都是 `TerminateProcess`）；
 - 关闭窗口或 `app.quit()` 会先结束所有侧车；进程被强杀时可能残留，孙进程不跟踪；
-- 侧车与主进程同用户权限，应用代码必须是可信代码。
+- 侧车以与主进程相同的用户权限运行。
 
 事件：
 
 | 事件 | 数据 |
 |---|---|
-| `process.stdout` / `process.stderr` | `{ id, pid, bytes }`（`processApi.onStdout` 已解码） |
 | `process.exit` | `{ id, pid, code, signal, executable }` |
 | `process.error` | `{ id, pid, stream, message }` |

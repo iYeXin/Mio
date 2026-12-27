@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mio_shell/src/data_plane.dart';
 import 'package:mio_shell/src/errors.dart';
 import 'package:mio_shell/src/process_manager.dart';
 import 'package:path/path.dart' as p;
@@ -12,9 +14,10 @@ void main() {
   late Directory outside;
   late List<MapEntry<String, Object?>> events;
 
-  MioProcessManager createManager({List<String>? roots}) => MioProcessManager(
+  MioProcessManager createManager({List<String>? roots, MioDataPlane? dataPlane}) => MioProcessManager(
         roots: roots ?? <String>[root.path],
         emit: (name, data) => events.add(MapEntry(name, data)),
+        dataPlane: dataPlane,
       );
 
   Matcher throwsMioCode(String code) => throwsA(
@@ -105,16 +108,9 @@ void main() {
   });
 
   group('parameter validation', () {
-    test('rejects an unknown process id before touching stdin', () async {
+    test('rejects an unknown process id when killing', () async {
       await expectLater(
-        createManager().call('process.write', <String, dynamic>{'id': '42', 'data': ''}),
-        throwsMioCode('PROCESS_NOT_FOUND'),
-      );
-    });
-
-    test('rejects an unknown process id carrying invalid base64', () async {
-      await expectLater(
-        createManager().call('process.write', <String, dynamic>{'id': 'x', 'data': '***'}),
+        createManager().call('process.kill', <String, dynamic>{'id': '42'}),
         throwsMioCode('PROCESS_NOT_FOUND'),
       );
     });
@@ -131,22 +127,6 @@ void main() {
     });
   });
 
-  group('chunking', () {
-    test('splits large payloads into bounded base64 chunks', () {
-      final bytes = List<int>.generate(mioProcessChunkSize * 2 + 7, (i) => i % 256);
-
-      final chunks = mioProcessChunks(bytes).toList();
-
-      expect(chunks, hasLength(3));
-      final rebuilt = chunks.expand(base64Decode).toList();
-      expect(rebuilt, bytes);
-    });
-
-    test('emits nothing for empty input', () {
-      expect(mioProcessChunks(const <int>[]), isEmpty);
-    });
-  });
-
   group('windows sidecars', () {
     final system32 = Platform.environment['SystemRoot'] == null
         ? null
@@ -156,26 +136,39 @@ void main() {
         Platform.isWindows && findstr != null && File(findstr).existsSync();
 
     test(
-      'writes stdin, reads stdout and reports the exit code',
+      'moves stdin/stdout over data channels and reports the exit code',
       () async {
-        final manager = createManager(roots: <String>[system32!]);
+        final plane = MioDataPlane(creditDelay: const Duration(milliseconds: 1));
+        final frames = <List<int>>[];
+        plane.attachLane('interactive', frames.add);
+        final manager = createManager(roots: <String>[system32!], dataPlane: plane);
 
         final spawn = await manager.call('process.spawn', <String, dynamic>{
           'path': findstr,
           'args': <String>['pong'],
         }) as Map<String, Object?>;
+        final channels = spawn['channels']! as Map<String, Object?>;
+        final stdin = channels['stdin']! as int;
+        final stdout = channels['stdout']! as int;
+        final stderr = channels['stderr']! as int;
 
-        await manager.call('process.write', <String, dynamic>{
-          'id': spawn['id'],
-          'data': base64Encode(utf8.encode('hello\npong\n')),
-        });
-        await manager.call('process.closeStdin', <String, dynamic>{'id': spawn['id']});
+        plane.ready(<String, dynamic>{'id': stdout, 'windowBytes': 4096});
+        plane.ready(<String, dynamic>{'id': stderr, 'windowBytes': 4096});
+        final reply = plane.ready(<String, dynamic>{'id': stdin, 'windowBytes': 4096});
+        expect(reply['credit'], 4096);
+
+        plane.handleFrame(
+          'interactive',
+          encodeMioDataFrame(1, stdin, utf8.encode('hello\npong\n')),
+        );
+        plane.handleFrame('interactive', encodeMioDataFrame(2, stdin, const <int>[]));
 
         final exit = await _waitForEvent(events, 'process.exit');
         expect(exit['code'], 0);
 
-        final output = await _stdoutWithin(events, 'pong');
+        final output = await _channelText(frames, stdout, 'pong');
         expect(output, contains('pong'));
+        await plane.dispose();
       },
       skip: available ? false : 'Windows findstr.exe not available',
     );
@@ -183,7 +176,9 @@ void main() {
     test(
       'kills a process that is waiting on stdin',
       () async {
-        final manager = createManager(roots: <String>[system32!]);
+        final plane = MioDataPlane();
+        plane.attachLane('interactive', (_) {});
+        final manager = createManager(roots: <String>[system32!], dataPlane: plane);
 
         final spawn = await manager.call('process.spawn', <String, dynamic>{
           'path': findstr,
@@ -198,6 +193,7 @@ void main() {
         final exit = await _waitForEvent(events, 'process.exit');
         expect(exit['id'], spawn['id']);
         expect(manager.runningCount, 0);
+        await plane.dispose();
       },
       skip: available ? false : 'Windows findstr.exe not available',
     );
@@ -219,21 +215,28 @@ Future<Map<String, Object?>> _waitForEvent(
   fail('event $name never arrived; saw ${events.map((entry) => entry.key).toList()}');
 }
 
-Future<String> _stdoutWithin(
-  List<MapEntry<String, Object?>> events,
+Future<String> _channelText(
+  List<List<int>> frames,
+  int channelId,
   String needle, {
   Duration timeout = const Duration(seconds: 5),
 }) async {
   final deadline = DateTime.now().add(timeout);
   var decoded = '';
   while (DateTime.now().isBefore(deadline)) {
-    final buffer = StringBuffer();
-    for (final entry in events) {
-      if (entry.key != 'process.stdout') continue;
-      buffer.write(utf8.decode(base64Decode((entry.value as Map)['data'] as String), allowMalformed: true));
+    final builder = BytesBuilder(copy: false);
+    var ended = false;
+    for (final bytes in List<List<int>>.from(frames)) {
+      final frame = decodeMioDataFrame(bytes);
+      if (frame.channelId != channelId) continue;
+      if (frame.isEnd) {
+        ended = true;
+        break;
+      }
+      builder.add(frame.payload);
     }
-    decoded = buffer.toString();
-    if (decoded.contains(needle)) return decoded;
+    decoded = utf8.decode(builder.takeBytes(), allowMalformed: true);
+    if (decoded.contains(needle) && ended) return decoded;
     await Future<void>.delayed(const Duration(milliseconds: 20));
   }
   return decoded;

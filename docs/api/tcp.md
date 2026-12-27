@@ -1,8 +1,7 @@
 # TCP
 
 页面直接控制一条到 `host:port` 的原始 TCP 连接。控制调用（连接、选项、关闭、流控）走
-JSON-RPC 桥；**字节不走**：每条连接有自己的 WebSocket，两边都是二进制帧，没有 base64、没有
-逐块 JSON。
+JSON-RPC 桥；每条连接的字节走独立 WebSocket 的二进制帧。
 
 ```ts
 import { tcp } from "@iyexin/mio-api";
@@ -13,7 +12,7 @@ conn.onData((chunk) => console.log("got", chunk.length, "bytes"));
 conn.onClose(({ code, reason }) => console.log("closed", code, reason));
 
 conn.send("hello");                    // 字符串按 UTF-8 编码
-conn.send(new Uint8Array([1, 2, 3]));  // 二进制视图直接发送，不复制
+conn.send(new Uint8Array([1, 2, 3]));  // 二进制视图
 conn.send(arrayBuffer);
 
 await conn.finish(); // 只关闭发送方向（FIN），仍然可以继续接收
@@ -104,11 +103,11 @@ await conn.close();  // 两端都关
 
 ## 流控与效率
 
-数据通路完全不经过 JSON 或 base64，且两个方向都不会无限缓冲：
+数据通路使用二进制帧，不使用 JSON 或 base64；两个方向都受窗口限制：
 
 - **壳 → 页面**：壳最多允许 `windowBytes` 字节处于"已发但未确认"状态（`TcpInfo.inFlight`）。
   页面在把消息交给 `onData` 回调之后确认（攒到窗口的 1/4 或 4 ms 发一次，走 `tcp.ack`）；
-  确认到达前 TCP 套接字保持暂停（对端窗口随之关闭）。`onData` 处理得慢，壳就不会继续读套接字。
+  确认到达前 TCP 套接字保持暂停（对端窗口随之关闭）。`onData` 处理得慢时，壳会暂停读取套接字。
 - **页面 → 壳**：壳写 TCP 套接字时若积压超过同一窗口，就暂停读取 WebSocket；浏览器侧的
   `conn.bufferedAmount` 随之增长，页面可以据此节流自己的 `send()`。
 - **显式控制**：`conn.pause()` / `conn.resume()` 直接停 / 启壳对套接字的读取，用于应用层的
@@ -119,24 +118,11 @@ await conn.close();  // 两端都关
   自行合并成较大的块（例如 64 KB–1 MB）可以显著减少帧开销。
 - 默认开启 `TCP_NODELAY`；默认没有空闲定时器（只有配置了 `idleTimeoutMs` 才会有）。
 
-本机环回实测（Windows，8 MB，Dart 测试进程）：壳→页面约 80 MB/s、页面→壳约 110 MB/s、
-echo 往返约 58 MB/s；打包后的应用（WebView 页面，16 MB echo）约 174 ms。
+数据通道在页面与壳之间传输原始二进制帧；接收确认通过 JSON-RPC 的 `tcp.ack` 单独发送，
+不占用数据通道。`tcp.connect` 返回的通道 URL 是一次性、30 秒有效的 ticket，升级请求
+需带应用自己的 `Origin`。
 
-数据通道的线协议（只有在绕过 `TcpConnection` 直接写 `/__mio__/tcp` 时才需要关心）：
-
-```text
-页面 → 壳   二进制帧   写入 TCP 套接字的字节
-壳 → 页面   二进制帧   从 TCP 套接字读到的字节
-```
-
-确认不在这条通道上，而是 `tcp.ack { id, bytes }` 走 JSON-RPC 桥：壳在 TCP 写缓冲满时会
-暂停数据通道，如果确认排在暂停的数据后面，两个方向会互相卡死。
-
-通道 URL 由 `tcp.connect` 返回，里面是一个一次性、30 秒有效的 ticket；升级请求必须带上
-应用自己的 `Origin`，ticket 用一次即失效。
-
-> 与 `http` 一样，`tcp.connect` 可以连任意主机和端口，不受额外的权限限制：页面就是应用
-> 本身。不要在页面里执行来自不可信来源的脚本。
+> `tcp.connect` 可以连接任意主机和端口；页面代码应视为应用自身的可信代码。
 
 ## 与 `http` 的关系
 

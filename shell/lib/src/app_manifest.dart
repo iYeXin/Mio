@@ -17,6 +17,7 @@ class AppManifest {
     this.orientation = 'auto',
     this.requiredApiVersion,
     this.foregroundService = false,
+    this.foregroundType = 'dataSync',
     this.x,
     this.y,
     this.center = true,
@@ -77,6 +78,9 @@ class AppManifest {
 
   /// Whether the app declared `android.foregroundService` in mio.config.json.
   final bool foregroundService;
+
+  /// Foreground-service type selected by `capabilities.foreground.type`.
+  final String foregroundType;
 
   /// Initial window position, or null for the platform default.
   final int? x;
@@ -170,6 +174,7 @@ class AppManifest {
       requiredApiVersion:
           requiresMap['apiVersion'] is String ? requiresMap['apiVersion'] as String : null,
       foregroundService: androidMap['foregroundService'] == true,
+      foregroundType: _foregroundType(androidMap['foregroundType']),
       x: _optionalInt(windowMap['x']),
       y: _optionalInt(windowMap['y']),
       center: windowMap['center'] != false,
@@ -212,6 +217,7 @@ class AppManifest {
         if (foregroundService || statusBar != 'visible' || orientation != 'auto')
           'android': {
             if (foregroundService) 'foregroundService': true,
+            if (foregroundService) 'foregroundType': foregroundType,
             if (statusBar != 'visible') 'statusBar': statusBar,
             if (orientation != 'auto') 'orientation': orientation,
           },
@@ -219,6 +225,19 @@ class AppManifest {
 
   static const Set<String> _barModes = {'visible', 'hidden', 'immersive'};
   static const Set<String> _orientations = {'auto', 'portrait', 'landscape'};
+  static const Set<String> _foregroundTypes = {
+    'dataSync',
+    'mediaPlayback',
+    'phoneCall',
+    'location',
+    'connectedDevice',
+    'mediaProjection',
+    'camera',
+    'microphone',
+    'health',
+    'remoteMessaging',
+    'specialUse',
+  };
 
   static String _theme(Object? value) {
     return value == 'light' || value == 'dark' ? value! as String : 'system';
@@ -230,6 +249,10 @@ class AppManifest {
 
   static String _orientation(Object? value) {
     return value is String && _orientations.contains(value) ? value : 'auto';
+  }
+
+  static String _foregroundType(Object? value) {
+    return value is String && _foregroundTypes.contains(value) ? value : 'dataSync';
   }
 
   /// Accepts `"x.png"` (both brightnesses) and `{ light, dark }`.

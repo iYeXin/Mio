@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 
@@ -23,9 +24,33 @@ class MioForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val title = intent?.getStringExtra("title") ?: "Mio"
         val text = intent?.getStringExtra("text") ?: "Running in the background"
-        running = true
-        startForeground(NOTIFICATION_ID, buildNotification(this, title, text))
-        return START_STICKY
+        val type = foregroundTypeMask(intent?.getStringExtra("type") ?: "dataSync")
+        val notification = buildNotification(this, title, text)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && type != 0) {
+                startForeground(NOTIFICATION_ID, notification, type)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            running = true
+        } catch (error: Exception) {
+            running = false
+            stopSelf()
+            throw error
+        }
+        // START_STICKY would restart an empty service after the Flutter engine
+        // and page are gone, which is not the lifetime this API promises.
+        return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ gives dataSync foreground services a daily runtime budget.
+     * The system calls this before the timeout becomes an ANR; stop cleanly.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        running = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
@@ -38,10 +63,11 @@ class MioForegroundService : Service() {
         const val NOTIFICATION_ID = 4101
         const val CHANNEL_ID = "mio.foreground"
 
-        fun start(context: Context, title: String, text: String) {
+        fun start(context: Context, title: String, text: String, type: String) {
             val intent = Intent(context, MioForegroundService::class.java).apply {
                 putExtra("title", title)
                 putExtra("text", text)
+                putExtra("type", type)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -75,6 +101,22 @@ class MioForegroundService : Service() {
         @Volatile
         var running: Boolean = false
 
+        /** Maps a config type name to ServiceInfo's foreground-service bit. */
+        fun foregroundTypeMask(type: String): Int = when (type) {
+            "dataSync" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            "mediaPlayback" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            "phoneCall" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            "location" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            "connectedDevice" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            "mediaProjection" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            "camera" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            "microphone" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            "health" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
+            "remoteMessaging" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            "specialUse" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            else -> 0
+        }
+
         fun buildNotification(context: Context, title: String, text: String): Notification {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -106,6 +148,12 @@ class MioForegroundService : Service() {
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_mio_notification)
                 .setOngoing(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                    }
+                }
                 .apply { if (pending != null) setContentIntent(pending) }
                 .build()
         }

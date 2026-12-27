@@ -20,7 +20,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import io.flutter.embedding.android.FlutterActivity
+import cl.puntito.simple_pip_mode.PipCallbackHelperActivityWrapper
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -28,9 +28,10 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 
-class MainActivity : FlutterActivity() {
+class MainActivity : PipCallbackHelperActivityWrapper() {
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var channel: MethodChannel
+    private lateinit var pipExitChannel: MethodChannel
 
     private var pendingStorage: MethodChannel.Result? = null
     private var pendingTree: MethodChannel.Result? = null
@@ -81,6 +82,40 @@ class MainActivity : FlutterActivity() {
         // Report bar visibility changes (the user can swipe a hidden bar back
         // in) to Dart, which forwards them as `app.systemBars`.
         window.decorView.post { installInsetsWatcher() }
+
+        // PiP entry/configuration is handled by simple_pip_mode. Android has no
+        // reliable "exit PiP" primitive, so bring the singleTop activity back
+        // to the front to expand it; this channel is the only Mio-side hook.
+        pipExitChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "mio/pip",
+        )
+        pipExitChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "exit" -> {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                        !isInPictureInPictureMode
+                    ) {
+                        result.success(false)
+                    } else {
+                        try {
+                            startActivity(
+                                Intent(this, MainActivity::class.java).apply {
+                                    addFlags(
+                                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                                    )
+                                },
+                            )
+                            result.success(true)
+                        } catch (error: Exception) {
+                            result.error("pip_exit_failed", error.message, null)
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
@@ -195,7 +230,9 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     val state = permissionState(name)
-                    if (state == "granted" || state == "notApplicable") {
+                    if (state == "granted" || state == "notApplicable" ||
+                        state == "permanentlyDenied"
+                    ) {
                         // Nothing to ask: answer immediately instead of opening
                         // a dialog the system would dismiss on its own.
                         result.success(mapOf("state" to state))
@@ -248,10 +285,12 @@ class MainActivity : FlutterActivity() {
                 "foreground.start" -> {
                     val title = call.argument<String>("title") ?: "Mio"
                     val text = call.argument<String>("text") ?: "Running"
+                    val type = call.argument<String>("type") ?: "dataSync"
                     try {
-                        MioForegroundService.running = true
-                        MioForegroundService.start(this, title, text)
-                        result.success(mapOf("running" to true))
+                        MioForegroundService.start(this, title, text, type)
+                        // This means the system accepted the start request; the
+                        // service publishes its real state once startForeground succeeds.
+                        result.success(mapOf("running" to true, "requested" to true))
                     } catch (error: Exception) {
                         MioForegroundService.running = false
                         result.error("foreground_failed", error.message, null)
@@ -870,6 +909,7 @@ class MainActivity : FlutterActivity() {
             } else {
                 emptyArray()
             }
+        "microphone" -> arrayOf(Manifest.permission.RECORD_AUDIO)
         "media.images" ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
@@ -895,17 +935,71 @@ class MainActivity : FlutterActivity() {
     private fun permissionGranted(permission: String): Boolean =
         checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
+    /** Permissions the merged APK manifest really declares. */
+    private val requestedPermissions: Set<String> by lazy {
+        packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+            .requestedPermissions?.toSet() ?: emptySet()
+    }
+
+    private fun permissionDeclared(permissions: Array<String>): Boolean =
+        permissions.all { it in requestedPermissions }
+
+    private fun permissionPrefs() =
+        getSharedPreferences("mio.permissions", MODE_PRIVATE)
+
+    /**
+     * A previous request produced "don't ask again". `status` can now report
+     * `permanentlyDenied` across page reloads and process restarts without
+     * guessing that every never-asked permission is permanent.
+     */
+    private fun permissionWasPermanentlyDenied(name: String): Boolean =
+        permissionPrefs().getBoolean("permanentlyDenied.$name", false)
+
+    private fun rememberPermissionOutcome(name: String, state: String) {
+        val prefs = permissionPrefs()
+        if (state == "permanentlyDenied") {
+            prefs.edit().putBoolean("permanentlyDenied.$name", true).apply()
+        } else if (state == "granted" || state == "limited" || state == "denied") {
+            prefs.edit().remove("permanentlyDenied.$name").apply()
+        }
+    }
+
+    /**
+     * Android 14+ can grant selected photos/videos through the system picker.
+     * READ_MEDIA_IMAGES/VIDEO is then denied while
+     * READ_MEDIA_VISUAL_USER_SELECTED is granted: report the partial grant
+     * instead of claiming the user denied access altogether.
+     */
+    private fun isLimitedMediaAccess(name: String, permissions: Array<String>): Boolean {
+        if (name != "media.images" && name != "media.video") return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        if (permissions.all { permissionGranted(it) }) return false
+        return permissionGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+    }
+
     /**
      * Current state without asking.
-     *
-     * `permanentlyDenied` cannot be read without requesting, so a status check
-     * only ever reports granted/denied; ask to learn the rest.
      */
     private fun permissionState(name: String): String {
         if (name !in PERMISSION_NAMES) return "notApplicable"
         val permissions = permissionNames(name)
         if (permissions.isEmpty()) return "granted"
-        return if (permissions.all { permissionGranted(it) }) "granted" else "denied"
+        if (!permissionDeclared(permissions)) return "notApplicable"
+        val missing = permissions.filterNot { permissionGranted(it) }
+        if (missing.isEmpty()) {
+            rememberPermissionOutcome(name, "granted")
+            return "granted"
+        }
+        if (isLimitedMediaAccess(name, permissions)) {
+            rememberPermissionOutcome(name, "limited")
+            return "limited"
+        }
+        if (permissionWasPermanentlyDenied(name) &&
+            missing.all { !shouldShowRequestPermissionRationale(it) }
+        ) {
+            return "permanentlyDenied"
+        }
+        return "denied"
     }
 
     /**
@@ -919,8 +1013,10 @@ class MainActivity : FlutterActivity() {
     private fun permissionStateAfterRequest(name: String): String {
         val permissions = permissionNames(name)
         if (permissions.isEmpty()) return "granted"
+        if (!permissionDeclared(permissions)) return "notApplicable"
         val missing = permissions.filterNot { permissionGranted(it) }
         if (missing.isEmpty()) return "granted"
+        if (isLimitedMediaAccess(name, permissions)) return "limited"
         return if (missing.all { !shouldShowRequestPermissionRationale(it) }) {
             "permanentlyDenied"
         } else {
@@ -931,21 +1027,27 @@ class MainActivity : FlutterActivity() {
     private fun startNextPermissionRequest() {
         if (permissionRequestInFlight) return
         val head = permissionQueue.firstOrNull() ?: return
-        val missing = permissionNames(head.first).filterNot { permissionGranted(it) }
-        if (missing.isEmpty()) {
-            // Already granted (or nothing to ask): answer without a dialog.
+        val state = permissionState(head.first)
+        if (state != "denied" && state != "limited") {
+            // Already granted, permanently denied, pruned from the manifest,
+            // or not a runtime permission: answer without another dialog.
             permissionQueue.removeFirst()
-            head.second.success(mapOf("state" to permissionState(head.first)))
+            head.second.success(mapOf("state" to state))
             startNextPermissionRequest()
             return
         }
+        val missing = permissionNames(head.first).filterNot { permissionGranted(it) }
         permissionRequestInFlight = true
         try {
             requestPermissions(missing.toTypedArray(), REQUEST_PERMISSION)
         } catch (error: Exception) {
             permissionRequestInFlight = false
             permissionQueue.removeFirst()
-            head.second.success(mapOf("state" to "denied"))
+            head.second.error(
+                "request_failed",
+                error.message ?: "Could not show the permission dialog",
+                null,
+            )
             startNextPermissionRequest()
         }
     }
@@ -960,7 +1062,9 @@ class MainActivity : FlutterActivity() {
             permissionRequestInFlight = false
             val head = permissionQueue.removeFirstOrNull()
             if (head != null) {
-                head.second.success(mapOf("state" to permissionStateAfterRequest(head.first)))
+                val state = permissionStateAfterRequest(head.first)
+                rememberPermissionOutcome(head.first, state)
+                head.second.success(mapOf("state" to state))
                 startNextPermissionRequest()
             }
             return
@@ -975,6 +1079,21 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        // A MethodChannel result cannot survive the Activity. Fail queued
+        // requests instead of leaving page Promises pending forever.
+        permissionRequestInFlight = false
+        while (permissionQueue.isNotEmpty()) {
+            val pending = permissionQueue.removeFirst()
+            try {
+                pending.second.error(
+                    "activity_destroyed",
+                    "The Activity was destroyed before the permission request finished",
+                    null,
+                )
+            } catch (_: Exception) {
+                // The engine may already be detached.
+            }
+        }
         executor.shutdown()
         super.onDestroy()
     }
@@ -986,6 +1105,12 @@ class MainActivity : FlutterActivity() {
 
         /** Names the permission broker accepts; anything else is notApplicable. */
         private val PERMISSION_NAMES =
-            setOf("notifications", "media.images", "media.video", "media.save")
+            setOf(
+                "notifications",
+                "microphone",
+                "media.images",
+                "media.video",
+                "media.save",
+            )
     }
 }

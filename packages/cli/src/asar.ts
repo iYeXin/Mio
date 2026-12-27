@@ -88,8 +88,12 @@ export async function createAppAsar(options: CreateAsarOptions): Promise<CreateA
     const foregroundService =
       options.config.android?.foregroundService === true ||
       foregroundType(capabilities?.foreground) !== undefined;
+    const foregroundServiceType =
+      foregroundType(capabilities?.foreground) ?? "dataSync";
     const android = {
-      ...(foregroundService ? { foregroundService: true } : {}),
+      ...(foregroundService
+        ? { foregroundService: true, foregroundType: foregroundServiceType }
+        : {}),
       ...(options.config.android?.statusBar ? { statusBar: options.config.android.statusBar } : {}),
       ...(options.config.android?.orientation ? { orientation: options.config.android.orientation } : {}),
     };

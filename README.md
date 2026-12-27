@@ -54,6 +54,11 @@ build/mio/windows/My-App/
 `window.Mio`。页面调用经 WebSocket（JSON-RPC 2.0）到壳，壳再落到平台 API。
 桥每一轮启动生成一次性 token，只监听 `127.0.0.1`。
 
+控制与数据分离：进程 stdio、`http.serve` 请求/响应体和沙箱文件正文走独立的多路复用
+二进制 WebSocket 通道（`interactive` / `bulk` lane），按 credit 窗口做端到端背压，
+不再以 base64 穿过 JSON-RPC；控制连接仍只传 JSON-RPC 小消息和 credit/reset 等控制信号。
+给 `<img>` / `<video>` / 下载链接使用的资源继续走 HTTP blob 边缘，带宽高、支持 Range。
+
 ## 能力
 
 | 命名空间 | 内容 |
@@ -71,6 +76,8 @@ build/mio/windows/My-App/
 | `Mio.notify` | 系统通知（Android） |
 | `Mio.media` | 相册/图片选择 |
 | `Mio.foreground` | Android 前台服务（需在配置里声明） |
+| `Mio.pip` | 系统画中画，内容为应用提供的 RGBA 帧/媒体流（Android） |
+| `Mio.ble` | BLE 扫描、连接与 GATT 操作（flutter_blue_plus，Android + Windows） |
 | `Mio.tray` | Windows 托盘图标与菜单 |
 | `Mio.share` | 系统分享（文本 / 文件） |
 

@@ -17,6 +17,9 @@ import 'known_folders.dart';
 import 'media_store.dart';
 import 'asar.dart';
 import 'atomic_file.dart';
+import 'bluetooth_controller.dart';
+import 'bluetooth_flutter_blue_plus.dart';
+import 'data_plane.dart';
 import 'errors.dart';
 import 'device_api.dart';
 import 'extras_api.dart';
@@ -25,6 +28,7 @@ import 'mime.dart';
 import 'native_manager.dart';
 import 'notifications.dart';
 import 'permissions.dart';
+import 'pip_controller.dart';
 import 'platform_actions.dart';
 import 'process_manager.dart';
 import 'tcp_api.dart';
@@ -32,7 +36,7 @@ import 'window_actions.dart';
 
 export 'errors.dart' show MioApiException;
 
-const String mioApiVersion = '2.1.0';
+const String mioApiVersion = '3.0.0';
 
 /// Color the shell paints behind the Android status bar (set via platform.setSystemBars).
 final ValueNotifier<Color?> mioSystemBarColor = ValueNotifier<Color?>(null);
@@ -60,7 +64,8 @@ class MioApi with WidgetsBindingObserver {
     MioTcpApi? tcp,
     this.asar,
   })  : _fsRoot = Directory(p.join(dataDir.path, 'app')),
-        platformActions = createPlatformActions(platformName) {
+        platformActions = createPlatformActions(platformName),
+        _data = MioDataPlane() {
     WidgetsBinding.instance.addObserver(this);
     _fsRoot.createSync(recursive: true);
     _mediaStore = mediaStore ??
@@ -85,6 +90,7 @@ class MioApi with WidgetsBindingObserver {
       // app data directory; nothing else is startable from the page.
       roots: <String>[p.dirname(Platform.resolvedExecutable), _fsRoot.path],
       emit: emit,
+      dataPlane: _data,
     );
     _nativeManager = MioNativeManager(
       asar: asar,
@@ -98,6 +104,7 @@ class MioApi with WidgetsBindingObserver {
       resolvePath: _resolvePath,
       platformName: platformName,
       scratchDir: Directory(p.join(_fsRoot.path, '.mio-http')),
+      dataPlane: _data,
     );
     _device = MioDeviceApi(
       platformName: platformName,
@@ -115,6 +122,15 @@ class MioApi with WidgetsBindingObserver {
       manifest: manifest,
       emit: emit,
     );
+    _pip = MioPipController(
+      dataPlane: _data,
+      emit: emit,
+      platformName: platformName,
+    );
+    _bluetooth = MioBluetoothController(
+      backend: FlutterBluePlusBackend(),
+      emit: emit,
+    );
   }
 
   final AppManifest manifest;
@@ -124,6 +140,7 @@ class MioApi with WidgetsBindingObserver {
   final PlatformActions platformActions;
   final AsarArchive? asar;
   final Directory _fsRoot;
+  final MioDataPlane _data;
   late final MioLocations _locations;
   late final MediaStoreClient? _mediaStore;
   late final SafStore? _saf;
@@ -189,6 +206,20 @@ class MioApi with WidgetsBindingObserver {
   late final MioExtrasApi _extras;
   late final MioPermissions _permissions;
   late final MioNotifications _notifications;
+  late final MioPipController _pip;
+  late final MioBluetoothController _bluetooth;
+
+  /// Binary data plane shared by process pipes, HTTP bodies and file streams.
+  MioDataPlane get data => _data;
+
+  /// Runtime permission broker used by the bridge and Android WebView.
+  MioPermissions get permissions => _permissions;
+
+  /// Android Picture-in-Picture session and non-WebView frame renderer.
+  MioPipController get pip => _pip;
+
+  /// BLE scanning, connection and GATT operations (Android + Windows).
+  MioBluetoothController get bluetooth => _bluetooth;
 
   /// When the shell finished starting; exposed for diagnostics.
   final DateTime _startedAt = DateTime.now().toUtc();
@@ -198,6 +229,14 @@ class MioApi with WidgetsBindingObserver {
   void bindEventSink(MioEventSink? sink) {
     _eventSink = sink;
   }
+
+  /// The server owns the control WebSocket; the data plane only needs a way to
+  /// send small credit / reset / completion notifications through it.
+  void bindDataNotifier(MioDataNotifier? notifier) =>
+      _data.bindNotifier(notifier);
+
+  void bindDataUrlFactory(String Function(String lane)? factory) =>
+      _data.bindUrlFactory(factory);
 
   /// Mints a blob URL for `<img>` / `<video>`; only the bound server knows the
   /// origin and the port, so the factory is injected instead of constructed.
@@ -335,6 +374,22 @@ class MioApi with WidgetsBindingObserver {
   }
 
   Future<Object?> call(String method, Map<String, dynamic> params) async {
+    if (method.startsWith('pip.')) {
+      return await _pip.call(method, params);
+    }
+    if (method.startsWith('ble.')) {
+      return await _bluetooth.call(method, params);
+    }
+    switch (method) {
+      case 'data.connect':
+        return _data.connectInfo(params);
+      case 'channel.ready':
+        return _data.ready(params);
+      case 'channel.credit':
+        return _data.credit(params);
+      case 'channel.reset':
+        return await _data.reset(params);
+    }
     if (method.startsWith('process.')) {
       return await _processCall(method, params);
     }
@@ -377,6 +432,9 @@ class MioApi with WidgetsBindingObserver {
             'tray': platformName == 'windows',
             'share': platformName == 'android' || platformName == 'windows',
             'tcp': true,
+            'dataPlane': true,
+            'pip': platformName == 'android',
+            'bluetooth': platformName == 'android' || platformName == 'windows',
           },
           if (manifest.capabilities != null) 'capabilities': manifest.capabilities,
         };
@@ -539,6 +597,10 @@ class MioApi with WidgetsBindingObserver {
         return await _copy(params);
       case 'fs.exists':
         return await _exists(params);
+      case 'fs.openReadChannel':
+        return await _openReadChannel(params);
+      case 'fs.openWriteChannel':
+        return await _openWriteChannel(params);
 
       case 'fs.url':
         // A URL the page can leave in the DOM: short-lived, bound to this path
@@ -629,9 +691,12 @@ class MioApi with WidgetsBindingObserver {
     bindBlobUrlFactory(null);
     bindTcpUrlFactory(null);
     await _tcp.dispose();
+    await _http.dispose();
+    await _pip.dispose();
+    await _bluetooth.dispose();
+    await _data.dispose();
     await _nativeManager.close();
     await _processManager.killAll();
-    await _http.dispose();
     await _extras.dispose();
   }
 
@@ -978,6 +1043,105 @@ class MioApi with WidgetsBindingObserver {
     } on FileSystemException catch (error) {
       throw MioApiException('FS_ERROR', error.message, {'path': error.path});
     }
+  }
+
+  /// Opens a sandbox file as a byte channel. Random access is expressed by
+  /// opening a range of a resource; the channel itself stays a plain ordered
+  /// byte stream, the same primitive used by process pipes and HTTP bodies.
+  Future<Object?> _openReadChannel(Map<String, dynamic> params) async {
+    final path = _resolvePath(_requiredString(params, 'path'));
+    final file = File(path);
+    if (!await file.exists()) {
+      throw MioApiException('FS_NOT_FOUND', 'File not found', {'path': path});
+    }
+    final int size;
+    try {
+      size = await file.length();
+    } on FileSystemException catch (error) {
+      throw MioApiException('FS_ERROR', error.message, {'path': error.path});
+    }
+    final offset = _optionalInt(params, 'offset') ?? 0;
+    final length = _optionalInt(params, 'length');
+    if (offset < 0 || offset > size) {
+      throw MioApiException('BAD_REQUEST', 'offset is outside the file');
+    }
+    if (length != null && length < 0) {
+      throw MioApiException('BAD_REQUEST', 'length must be non-negative');
+    }
+    final end = length != null && offset + length < size ? offset + length : size;
+    final channel = _data.openOutbound(lane: 'bulk', kind: 'fs.read');
+    unawaited(_pumpFileRead(file, channel, offset, end));
+    return <String, Object?>{
+      'channel': channel.id,
+      'lane': 'bulk',
+      'size': size,
+      'end': end,
+    };
+  }
+
+  Future<void> _pumpFileRead(
+    File file,
+    MioDataChannel channel,
+    int offset,
+    int end,
+  ) async {
+    try {
+      if (offset < end) {
+        await for (final chunk in file.openRead(offset, end)) {
+          await channel.write(chunk);
+        }
+      }
+      await channel.finish();
+    } on Object {
+      await channel.abort('file read failed');
+    }
+  }
+
+  Future<Object?> _openWriteChannel(Map<String, dynamic> params) async {
+    final path = _resolvePath(_requiredString(params, 'path'));
+    final append = params['append'] == true;
+    final target = File(path);
+    if (!append && await FileSystemEntity.type(path) == FileSystemEntityType.directory) {
+      throw MioApiException('FS_ERROR', 'Target is a directory', {'path': path});
+    }
+    final temporary = append ? target : partFileFor(target);
+    final IOSink sink;
+    try {
+      await target.parent.create(recursive: true);
+      sink = temporary.openWrite(mode: append ? FileMode.append : FileMode.write);
+    } on FileSystemException catch (error) {
+      throw MioApiException('FS_ERROR', error.message, {'path': error.path});
+    }
+
+    final channel = _data.openInbound(
+      lane: 'bulk',
+      kind: append ? 'fs.append' : 'fs.write',
+      onData: (chunk) async {
+        sink.add(chunk);
+        // Flushing per chunk is the backpressure point: credit returns only
+        // when the bytes have actually reached the file sink.
+        await sink.flush();
+      },
+      onFinish: () async {
+        await sink.flush();
+        await sink.close();
+        if (!append) {
+          if (await target.exists()) await target.delete();
+          await temporary.rename(target.path);
+        }
+      },
+      onReset: () async {
+        try {
+          await sink.close();
+        } on Object {
+          // The writer may already be closed.
+        }
+        if (!append && await temporary.exists()) {
+          await temporary.delete();
+        }
+      },
+    );
+    return <String, Object?>{'channel': channel.id, 'lane': 'bulk'};
   }
 
   /// Appends a timestamped line to `logs/mio.log` and rotates it at ~1 MB.
@@ -1677,6 +1841,13 @@ class MioApi with WidgetsBindingObserver {
     if (value is int) return value;
     if (value is num) return value.toInt();
     throw MioApiException('BAD_REQUEST', 'Missing integer parameter: $key');
+  }
+
+  int? _optionalInt(Map<String, dynamic> params, String key) {
+    final value = params[key];
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return null;
   }
 
   List<String>? _optionalStringList(Map<String, dynamic> params, String key) {

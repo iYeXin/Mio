@@ -4,8 +4,6 @@
 
 ## http
 
-`http` 由壳执行，不受 WebView 的同源策略与 CORS 限制。
-
 ```ts
 const r = await http.request({ url: "https://api.github.com/repos/iYeXin/Mio" });
 r.status;  // 200
@@ -23,8 +21,10 @@ await http.upload({ url: "https://example.com/put", path: "downloads/app.zip" })
 | `http.upload({ url, path, method?, id?, ... })` | 流式上传沙箱文件，返回 `{ status, bytes, headers, body }` |
 | `http.serve({ host?, port?, maxBodyBytes? })` | 启动本地服务，返回 `{ host, port }` |
 | `http.stop()` | 关闭服务 |
-| `http.respond(id, { status?, headers?, body?, bodyFile? })` | 回应一次请求 |
-| `http.onRequest(handler)` | 订阅并自动回应，返回取消函数 |
+| `http.respond(id, { status?, headers?, body?, bodyFile? })` | 流式回应一次请求；`body` 可为字符串、字节缓冲、Blob、`ReadableStream` 或异步可迭代对象 |
+| `http.onRequest(handler)` | 订阅并自动回应；请求体收集为 `Uint8Array`，返回取消函数 |
+| `http.onRequestStream(handler)` | 同上，但请求体是拉取驱动的 `ReadableStream<Uint8Array>`，可边收边处理 |
+| `http.beginResponse({ id, status?, headers? })` | 底层“开始响应”控制调用，返回响应通道 `{ channel, lane }`；`respond` 已封装 |
 | `http.onProgress(handler)` | 订阅 `http.progress` |
 
 规则：
@@ -41,13 +41,23 @@ await http.upload({ url: "https://example.com/put", path: "downloads/app.zip" })
 
 ```ts
 await http.serve({ host: "0.0.0.0", port: 8080 });
-await http.onRequest(async (request) => {
+await http.onRequestStream(async (request) => {
   if (request.path === "/health") {
     return { status: 200, headers: { "content-type": "text/plain" }, body: "ok" };
+  }
+  if (request.path === "/echo") {
+    // 请求体和响应体都是 Web Stream，不先进入 JSON/base64。
+    return { status: 200, body: request.body };
   }
   return { status: 404 };
 });
 ```
 
-请求事件数据：`{ id, method, path, query, headers, remote, body: Uint8Array }`。60 秒内
-不回应返回 504；请求体超过 `maxBodyBytes`（默认 16 MB）返回 413。
+本地服务收到的请求由控制事件 `http.request` 通知，事件携带 `{ id, method, path, query,
+headers, remote, bodyChannel, maxBodyBytes }`；`onRequest` / `onRequestStream` 已负责
+建立接收通道。请求体从壳流向页面，页面按消费速度归还 credit；响应正文通过
+`http.beginResponse` 创建的写通道直接发送给 HTTP 客户端。
+
+60 秒内不开始回应返回 504；响应体连续 60 秒没有进展会中止；请求体超过
+`maxBodyBytes`（默认 16 MB）时壳会重置请求体通道并直接返回 413。处理器抛出异常时
+`onRequest` / `onRequestStream` 自动返回 500。

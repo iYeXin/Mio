@@ -40,7 +40,7 @@ npm install
 ## 已有项目
 
 在项目根目录执行 `init`，只补缺失的部分。已有的 `package.json` 字段、脚本和依赖
-保持原样，`mio.config.json` 已存在时不动，重复执行不会重复初始化：
+保持原样，`mio.config.json` 已存在时不动，重复执行保持幂等：
 
 ```bash
 npx mio init
@@ -52,7 +52,7 @@ npx mio init
 
 ```bash
 npx mio upgrade        # 升到当前 CLI 的版本
-npx mio upgrade 0.2.0  # 指定版本
+npx mio upgrade 1.2.3  # 指定版本
 ```
 
 只改项目里 `@iyexin/mio-*` 的版本范围，然后运行 `npm install`。
@@ -87,8 +87,8 @@ build/mio/windows/My-App/
 build/mio/android/My-App-1.0.0.apk
 ```
 
-Android 运行时按 ABI 选择：`arm64`（默认，约 19 MB）、`universal`（约 54 MB，覆盖
-32 位设备与模拟器）、`x64`（约 20 MB，模拟器）。
+Android 运行时按 ABI 选择：`arm64`（默认）、`universal`（覆盖 32 位设备与模拟器）、
+`x64`（模拟器）。
 
 ### Android App Bundle（Play）
 
@@ -111,5 +111,5 @@ bundletool build-apks --bundle=build/mio/android/App-1.0.0.aab --output=app.apks
 
 - [配置](/configuration) —— 应用、窗口、构建与签名的全部字段
 - [API](/api) —— 命名空间、事件、错误码
-- [原生库](/native-extensions) —— 加载自己的 `.so` / `.dll`
+- [原生库](/api/native) —— 加载自己的 `.so` / `.dll`
 - [签名](/signing) —— 发布前的 Android 与 Windows 签名

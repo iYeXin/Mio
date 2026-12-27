@@ -24,10 +24,21 @@ await fs.save("backup.zip", await (await fetch(zipUrl)).blob());
 const lib = await nativeApi.load("demo");
 const sum = await nativeApi.call(lib.handle, "mio_add", "i32(i32,i32)", [2, 3]);
 
-// Windows only: start a sidecar and pipe stdio.
+// Windows only: start a sidecar; stdio are standard Web streams over binary channels.
 const child = await processApi.spawn({ path: "sidecar/helper.exe" });
-await processApi.write(child.id, "ping\n");
-await processApi.closeStdin(child.id);
+const reader = child.stdout.getReader();
+await child.stdin.write("ping\n");
+await child.stdin.close();
+const { value } = await reader.read();
+
+// Android PiP: frames are RGBA bytes; system action buttons arrive as events.
+// import { pip } from "@iyexin/mio-api";
+// const pipSession = await pip.start({ width: 480, height: 270, source: canvas, controls: "mediaOnlyPause" });
+
+// BLE (Android + Windows): scanning, GATT read/write and notifications.
+// import { ble } from "@iyexin/mio-api";
+// await ble.startScan({ services: ["180d"] });
+// await ble.connect(id, { license: "nonprofit" }); // or "commercial" with a license
 ```
 
 - `bootstrap.js` 是零依赖的 classic script，由运行时注入，也可被打包器 import；

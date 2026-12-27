@@ -5,13 +5,9 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'data_plane.dart';
 import 'errors.dart';
 import 'launch_args.dart';
-
-/// Maximum number of bytes carried by one `process.stdout` / `process.stderr`
-/// event. Larger writes from the child are split, so a chatty process cannot
-/// turn a single read into a multi-megabyte JSON-RPC message.
-const int mioProcessChunkSize = 16 * 1024;
 
 /// Maximum number of sidecar processes a single app may run at once. This is a
 /// guard rail against a bug in app code fork-bombing the machine, not a
@@ -19,18 +15,6 @@ const int mioProcessChunkSize = 16 * 1024;
 const int mioProcessLimit = 32;
 
 typedef MioProcessEventSink = void Function(String name, Object? data);
-
-/// Splits [bytes] into bounded, base64 encoded chunks.
-///
-/// The page concatenates the decoded chunks; chunk boundaries carry no meaning.
-Iterable<String> mioProcessChunks(List<int> bytes) sync* {
-  for (var offset = 0; offset < bytes.length; offset += mioProcessChunkSize) {
-    final end = offset + mioProcessChunkSize;
-    yield base64Encode(
-      bytes.sublist(offset, end > bytes.length ? bytes.length : end),
-    );
-  }
-}
 
 class _MioProcess {
   _MioProcess({
@@ -51,8 +35,8 @@ class _MioProcess {
 ///
 /// Mio does not provide a native plugin mechanism. The only supported way to
 /// run C/C++/Rust code is for the app to ship an executable and talk to it over
-/// its own protocol; this class is the "start a process and give me stdio"
-/// half of that contract and nothing more.
+/// its own protocol. This class starts the process and exposes its three pipes
+/// as binary data channels; lifecycle metadata stays on the control WebSocket.
 ///
 /// Executables must live inside one of [roots] (the install directory and the
 /// app data directory). Paths are canonicalised before the check so a symlink
@@ -61,12 +45,15 @@ class MioProcessManager {
   MioProcessManager({
     required Iterable<String> roots,
     required this.emit,
+    MioDataPlane? dataPlane,
   }) : _roots = roots
             .map((root) => p.normalize(p.absolute(root)))
-            .toList(growable: false);
+            .toList(growable: false),
+       _data = dataPlane ?? MioDataPlane();
 
   final List<String> _roots;
   final MioProcessEventSink emit;
+  final MioDataPlane _data;
   final Map<String, _MioProcess> _running = <String, _MioProcess>{};
   List<String>? _canonicalRoots;
   var _nextId = 0;
@@ -85,10 +72,6 @@ class MioProcessManager {
     switch (method) {
       case 'process.spawn':
         return spawn(params);
-      case 'process.write':
-        return write(params);
-      case 'process.closeStdin':
-        return closeStdin(params);
       case 'process.kill':
         return kill(params);
       case 'process.list':
@@ -292,20 +275,50 @@ class MioProcessManager {
     );
     _running[id] = handle;
 
-    process.stdout.listen(
-      (chunk) => _emitData(handle, 'stdout', chunk),
-      onError: (Object error) => _emitStreamError(handle, 'stdout', error),
-      cancelOnError: false,
+    final stdoutChannel = _data.openOutbound(
+      lane: 'interactive',
+      kind: 'process.stdout',
     );
-    process.stderr.listen(
-      (chunk) => _emitData(handle, 'stderr', chunk),
-      onError: (Object error) => _emitStreamError(handle, 'stderr', error),
-      cancelOnError: false,
+    final stderrChannel = _data.openOutbound(
+      lane: 'interactive',
+      kind: 'process.stderr',
     );
-    process.stdin.done.catchError((Object error) {
-      handle.stdinClosed = true;
-      _emitStreamError(handle, 'stdin', error);
-    });
+    final stdinChannel = _data.openInbound(
+      lane: 'interactive',
+      kind: 'process.stdin',
+      onData: (chunk) async {
+        try {
+          handle.process.stdin.add(chunk);
+          await handle.process.stdin.flush();
+        } on Object catch (error) {
+          handle.stdinClosed = true;
+          _emitStreamError(handle, 'stdin', error);
+          rethrow;
+        }
+      },
+      onFinish: () async {
+        if (handle.stdinClosed) return;
+        handle.stdinClosed = true;
+        try {
+          await handle.process.stdin.close();
+        } on Object catch (error) {
+          _emitStreamError(handle, 'stdin', error);
+          rethrow;
+        }
+      },
+      onReset: () async {
+        if (handle.stdinClosed) return;
+        handle.stdinClosed = true;
+        try {
+          await handle.process.stdin.close();
+        } on Object {
+          // The child may already have closed its end.
+        }
+      },
+    );
+
+    unawaited(_pumpOutput(handle, 'stdout', process.stdout, stdoutChannel));
+    unawaited(_pumpOutput(handle, 'stderr', process.stderr, stderrChannel));
     unawaited(_watchExit(handle));
 
     return {
@@ -313,54 +326,29 @@ class MioProcessManager {
       'pid': process.pid,
       'executable': executable,
       'cwd': cwd,
+      'channels': <String, Object?>{
+        'stdin': stdinChannel.id,
+        'stdout': stdoutChannel.id,
+        'stderr': stderrChannel.id,
+      },
     };
   }
 
-  Future<Object?> write(Map<String, dynamic> params) async {
-    final handle = _handle(params);
-    final data = _requiredString(params, 'data', allowEmpty: true);
-    if (handle.stdinClosed) {
-      throw MioApiException(
-        'PROCESS_STDIN_CLOSED',
-        'stdin is already closed for process ${handle.id}',
-        {'id': handle.id},
-      );
-    }
-    final List<int> bytes;
+  Future<void> _pumpOutput(
+    _MioProcess handle,
+    String stream,
+    Stream<List<int>> source,
+    MioDataChannel channel,
+  ) async {
     try {
-      bytes = base64Decode(data);
-    } on FormatException {
-      throw const MioApiException('BAD_REQUEST', 'data is not valid base64');
-    }
-    try {
-      // Writes are queued, not flushed: a sidecar that stops reading its stdin
-      // must not block the JSON-RPC call that produced the bytes.
-      handle.process.stdin.add(bytes);
-    } on StateError {
-      handle.stdinClosed = true;
-      throw MioApiException(
-        'PROCESS_STDIN_CLOSED',
-        'stdin is already closed for process ${handle.id}',
-        {'id': handle.id},
-      );
-    }
-    return null;
-  }
-
-  Future<Object?> closeStdin(Map<String, dynamic> params) async {
-    final handle = _handle(params);
-    if (handle.stdinClosed) return null;
-    handle.stdinClosed = true;
-    try {
-      await handle.process.stdin.close();
+      await for (final chunk in source) {
+        if (chunk.isNotEmpty) await channel.write(chunk);
+      }
+      await channel.finish();
     } on Object catch (error) {
-      throw MioApiException(
-        'PROCESS_WRITE_FAILED',
-        'Could not close stdin: $error',
-        {'id': handle.id},
-      );
+      _emitStreamError(handle, stream, error);
+      await channel.abort('$stream failed');
     }
-    return null;
   }
 
   Future<Object?> kill(Map<String, dynamic> params) async {
@@ -494,17 +482,6 @@ class MioProcessManager {
       return true;
     } on TimeoutException {
       return false;
-    }
-  }
-
-  void _emitData(_MioProcess handle, String stream, List<int> chunk) {
-    if (chunk.isEmpty) return;
-    for (final data in mioProcessChunks(chunk)) {
-      emit('process.$stream', {
-        'id': handle.id,
-        'pid': handle.pid,
-        'data': data,
-      });
     }
   }
 

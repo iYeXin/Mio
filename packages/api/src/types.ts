@@ -17,6 +17,35 @@ export interface MioBootstrap {
 
 export type BridgeState = "connecting" | "open" | "closed";
 
+export type DataChannelDirection = "read" | "write" | "rw";
+
+export interface DataChannelAttachOptions {
+  id: number;
+  lane: "interactive" | "bulk";
+  direction: DataChannelDirection;
+  windowBytes?: number;
+  onData?: (chunk: Uint8Array) => void | Promise<void>;
+  onFinish?: () => void | Promise<void>;
+  onReset?: (reason: string) => void;
+}
+
+export interface MioDataChannelHandle {
+  readonly id: number;
+  readonly lane: "interactive" | "bulk";
+  readonly kind: string;
+  /** Feeds bytes to the shell; credit-based, so this resolves only when sent. */
+  write(data: Uint8Array | ArrayBuffer | string): Promise<void>;
+  /** Sends END and waits until the shell has consumed the complete stream. */
+  finish(): Promise<void>;
+  /** Cancels the stream and releases its window on both sides. */
+  abort(reason?: string): void;
+}
+
+export interface MioDataChannels {
+  /** Registers a channel returned by a domain RPC and sends its initial window. */
+  attach(options: DataChannelAttachOptions): Promise<MioDataChannelHandle>;
+}
+
 /**
  * Set by the runtime bootstrap before any app code runs, so a page can tell
  * whether it is inside the Mio shell and which platform it is on.
@@ -59,6 +88,8 @@ export interface MioBridge {
   readBlob(path: string, location?: string): Promise<Uint8Array>;
   /** Write a file over HTTP. */
   writeBlob(path: string, data: ArrayBuffer | ArrayBufferView, location?: string): Promise<void>;
+  /** Low-level binary channel client used by the typed API wrappers. */
+  channels: MioDataChannels;
 }
 
 declare global {

@@ -3,20 +3,23 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'data_plane.dart';
 import 'errors.dart';
 
 /// HTTP client and server exposed through the bridge.
 ///
-/// Binary data never travels through JSON: request bodies come from strings or
-/// sandbox files, responses are either text or a sandbox file the page can read
-/// with `fs.blobUrl`. Requests honour the usual proxy environment variables.
+/// Binary data never travels through JSON. Client transfers use sandbox files
+/// as before, while `http.serve` request and response bodies are byte channels
+/// on the binary data plane. Requests honour the usual proxy environment
+/// variables.
 class MioHttpApi {
   MioHttpApi({
     required this.emit,
     required this.resolvePath,
     required this.platformName,
     required this.scratchDir,
-  });
+    MioDataPlane? dataPlane,
+  }) : _data = dataPlane;
 
   final void Function(String name, Object? data) emit;
 
@@ -27,6 +30,7 @@ class MioHttpApi {
 
   /// Directory used for response bodies and uploads; inside the sandbox.
   final Directory scratchDir;
+  final MioDataPlane? _data;
 
   static const int defaultTimeoutMs = 30000;
   static const int maxTimeoutMs = 120000;
@@ -49,8 +53,8 @@ class MioHttpApi {
         return await _upload(params);
       case 'http.serve':
         return await _serve(params);
-      case 'http.respond':
-        return await _respond(params);
+      case 'http.beginResponse':
+        return await _beginResponse(params);
       case 'http.stop':
         return await _stop();
       default:
@@ -491,94 +495,185 @@ class MioHttpApi {
     final id = '${_nextRequestId++}';
     final pending = _PendingResponse();
     _pending[id] = pending;
+    final data = _data;
+    if (data == null) {
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      await request.response.close();
+      _pending.remove(id);
+      return;
+    }
 
+    // Request body: external client -> data channel -> page. It starts flowing
+    // only when the page calls channel.ready and grants its window.
+    final body = data.openOutbound(lane: 'bulk', kind: 'http.request');
+    unawaited(_pumpRequestBody(request, body, maxBodyBytes, pending));
+    emit('http.request', <String, Object?>{
+      'id': id,
+      'method': request.method,
+      'path': request.uri.path,
+      'query': request.uri.query,
+      'headers': _requestHeaders(request),
+      'remote': request.connectionInfo?.remoteAddress.address ?? '',
+      'bodyChannel': body.id,
+      'maxBodyBytes': maxBodyBytes,
+    });
+
+    var committed = false;
     try {
-      final body = BytesBuilder(copy: false);
-      await for (final chunk in request) {
-        body.add(chunk);
-        if (body.length > maxBodyBytes) {
-          request.response.statusCode = HttpStatus.requestEntityTooLarge;
-          request.response.write('body exceeds $maxBodyBytes bytes');
+      final head = await pending.head.future.timeout(
+        responseTimeout,
+        onTimeout: () {
+          pending.reject('The page did not start a response in time');
+          return _plainHead(
+            HttpStatus.gatewayTimeout,
+            'The page did not start a response in time',
+          );
+        },
+      );
+      if (head.buffered != null) {
+        pending.reject('Response was completed before the page began streaming');
+        request.response.statusCode = head.status;
+        head.headers.forEach(request.response.headers.set);
+        request.response.add(head.buffered!);
+        committed = true;
+        await request.response.close();
+        return;
+      }
+
+      request.response.statusCode = head.status;
+      head.headers.forEach(request.response.headers.set);
+      committed = true;
+      final response = data.openInbound(
+        lane: 'bulk',
+        kind: 'http.response',
+        onData: (chunk) async {
+          _touchPending(pending);
+          request.response.add(chunk);
+          await request.response.flush();
+        },
+        onFinish: () async {
+          pending.idle?.cancel();
+          await request.response.flush();
           await request.response.close();
-          _pending.remove(id);
-          return;
+          if (!pending.finished.isCompleted) pending.finished.complete();
+        },
+        onReset: () async {
+          pending.idle?.cancel();
+          try {
+            await request.response.close();
+          } on Object {
+            // The response may already be closed or the client disconnected.
+          }
+          if (!pending.finished.isCompleted) pending.finished.complete();
+        },
+      );
+      pending.response = response;
+      pending.channelId.complete(response.id);
+      _touchPending(pending);
+      await pending.finished.future;
+    } catch (error) {
+      if (!committed) {
+        try {
+          request.response.statusCode = HttpStatus.internalServerError;
+          request.response.headers.contentType = ContentType.text;
+          request.response.write('HTTP handler failed: $error');
+          await request.response.close();
+        } on Object {
+          // The client may already have gone away.
         }
       }
-
-      emit('http.request', <String, Object?>{
-        'id': id,
-        'method': request.method,
-        'path': request.uri.path,
-        'query': request.uri.query,
-        'headers': _requestHeaders(request),
-        'remote': request.connectionInfo?.remoteAddress.address ?? '',
-        'bodyBase64': base64Encode(body.takeBytes()),
-      });
-
-      final response = await pending.completer.future.timeout(
-        responseTimeout,
-        onTimeout: () => _ServerResponse(
-          status: HttpStatus.gatewayTimeout,
-          headers: const <String, String>{},
-          body: Uint8List(0),
-        ),
-      );
-
-      request.response.statusCode = response.status;
-      response.headers.forEach((name, value) {
-        request.response.headers.set(name, value);
-      });
-      request.response.add(response.body);
-      await request.response.close();
-    } catch (_) {
-      try {
-        request.response.statusCode = HttpStatus.internalServerError;
-        await request.response.close();
-      } catch (_) {
-        // The client already disconnected.
-      }
     } finally {
+      pending.idle?.cancel();
       _pending.remove(id);
+      unawaited(body.abort('HTTP response finished'));
     }
   }
 
-  Future<Object?> _respond(Map<String, dynamic> params) async {
+  Future<void> _pumpRequestBody(
+    HttpRequest request,
+    MioDataChannel body,
+    int maxBodyBytes,
+    _PendingResponse pending,
+  ) async {
+    try {
+      var total = 0;
+      var overflowed = false;
+      await for (final chunk in request) {
+        total += chunk.length;
+        if (total > maxBodyBytes) {
+          if (!overflowed) {
+            overflowed = true;
+            await body.abort('request body exceeds $maxBodyBytes bytes');
+            if (!pending.head.isCompleted) {
+              pending.head.complete(
+                _plainHead(
+                  HttpStatus.requestEntityTooLarge,
+                  'Request body exceeds $maxBodyBytes bytes',
+                ),
+              );
+              pending.reject('Request body is too large');
+            }
+          }
+          // Drain the rest instead of closing the socket while the client is
+          // still writing: an early close can turn the 413 into a reset before
+          // the HTTP client manages to read its headers.
+          continue;
+        }
+        if (!overflowed) await body.write(chunk);
+      }
+      if (!overflowed) await body.finish();
+    } on Object catch (error) {
+      await body.abort('request body failed');
+      if (!pending.head.isCompleted) {
+        pending.head.complete(
+          _plainHead(HttpStatus.badRequest, 'Could not read request body: $error'),
+        );
+        pending.reject('Request body failed');
+      }
+    }
+  }
+
+  Future<Object?> _beginResponse(Map<String, dynamic> params) async {
     final id = _requiredString(params, 'id');
     final pending = _pending[id];
-    if (pending == null || pending.completer.isCompleted) {
+    if (pending == null || pending.closed || pending.head.isCompleted) {
       throw MioApiException('HTTP_NO_PENDING_REQUEST', 'No pending request', {
         'id': id,
       });
     }
-    pending.completer.complete(
-      _ServerResponse(
+    pending.head.complete(
+      _ResponseHead(
         status: _optionalInt(params, 'status') ?? 200,
         headers: _stringHeaders(params['headers']),
-        body: _bodyBytes(params),
       ),
     );
-    return null;
+    final channelId = await pending.channelId.future;
+    return <String, Object?>{'channel': channelId, 'lane': 'bulk'};
   }
 
-  Uint8List _bodyBytes(Map<String, dynamic> params) {
-    final text = params['body'];
-    if (text is String) return Uint8List.fromList(utf8.encode(text));
-    final path = _optionalString(params, 'bodyFile');
-    if (path != null) return File(resolvePath(path)).readAsBytesSync();
-    return Uint8List(0);
+  void _touchPending(_PendingResponse pending) {
+    pending.idle?.cancel();
+    pending.idle = Timer(responseTimeout, () {
+      final response = pending.response;
+      if (pending.closed || response == null) return;
+      pending.closed = true;
+      unawaited(response.abort('response body idle timeout'));
+    });
+  }
+
+  _ResponseHead _plainHead(int status, String message) {
+    return _ResponseHead(
+      status: status,
+      headers: const <String, String>{'content-type': 'text/plain; charset=utf-8'},
+      buffered: Uint8List.fromList(utf8.encode('$message\n')),
+    );
   }
 
   Future<Object?> _stop() async {
     final server = _server;
     _server = null;
     for (final pending in _pending.values) {
-      if (!pending.completer.isCompleted) {
-        pending.completer.complete(_ServerResponse(
-          status: HttpStatus.serviceUnavailable,
-          headers: const <String, String>{},
-          body: Uint8List(0),
-        ));
-      }
+      pending.reject('The HTTP server stopped');
     }
     _pending.clear();
     await server?.close(force: true);
@@ -636,19 +731,56 @@ class MioHttpApi {
 }
 
 class _PendingResponse {
-  final Completer<_ServerResponse> completer = Completer<_ServerResponse>();
+  _PendingResponse() {
+    // A page that never calls beginResponse must not produce an unhandled
+    // future error when the server rejects the request itself (for example a
+    // 413 response). Attaching this handler marks the future as observed;
+    // anyone that awaits it still receives the error.
+    channelId.future.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {},
+    );
+  }
+
+  final Completer<_ResponseHead> head = Completer<_ResponseHead>();
+  final Completer<int> channelId = Completer<int>();
+  final Completer<void> finished = Completer<void>();
+  MioDataChannel? response;
+  Timer? idle;
+  bool closed = false;
+
+  /// Stops a page from beginning a response after the server already decided
+  /// the outcome (timeout, oversized body, shutdown).
+  void reject(String message) {
+    closed = true;
+    if (!head.isCompleted) {
+      head.complete(
+        _ResponseHead(
+          status: HttpStatus.serviceUnavailable,
+          headers: const <String, String>{},
+          buffered: Uint8List(0),
+        ),
+      );
+    }
+    if (!channelId.isCompleted) {
+      channelId.completeError(
+        MioApiException('HTTP_NO_PENDING_REQUEST', message),
+      );
+    }
+    if (!finished.isCompleted) finished.complete();
+  }
 }
 
-class _ServerResponse {
-  _ServerResponse({
+class _ResponseHead {
+  const _ResponseHead({
     required this.status,
     required this.headers,
-    required this.body,
+    this.buffered,
   });
 
   final int status;
   final Map<String, String> headers;
-  final Uint8List body;
+  final Uint8List? buffered;
 }
 
 /// Emits throttled progress events for a download or upload.

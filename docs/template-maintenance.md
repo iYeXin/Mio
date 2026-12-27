@@ -15,8 +15,15 @@
 壳的依赖带了一条 Gradle 配置：`flutter_local_notifications` 需要 core library desugaring，
 所以 `shell/android/app/build.gradle.kts` 里有 `isCoreLibraryDesugaringEnabled` 与
 `coreLibraryDesugaring("com.android.tools:desugar_jdk_libs")`。再加插件时先确认它的
-`compileSdk` 要求不高于模板当前值（36），否则构建会被 `checkDebugAarMetadata` 拦下，
-报 "requires Android SDK version 37 or higher"——升级 compileSdk 之前先确认 CI 能装到对应平台。
+`compileSdk` 要求不高于模板当前值（37），否则构建会被 `checkDebugAarMetadata` 拦下。
+当前 `simple_pip_mode` 2.0.0 需要 compileSdk 37（Android 平台 37）；升级 Flutter/插件前
+先确认 CI 能装到对应平台。
+
+模板还依赖 `flutter_blue_plus` 2.3.17（Android + Windows）。Android 模板清单显式声明
+`BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` 以及 Android 11 及以下的旧 BLE 权限和
+`ACCESS_FINE_LOCATION`（`maxSdkVersion=30`）；重建模板后 `capabilities.bluetooth`
+才能正确保留它们。该插件 2.x 采用 FlutterBluePlus License；发版前确认项目的用途与
+许可证选择，Mio 的 BLE `connect` 强制调用方声明 `nonprofit` 或 `commercial`。
 
 脚本做的是：
 
@@ -30,6 +37,22 @@ flutter build windows --release -t lib/main_windows.dart
 
 需要 Flutter 3.47+；Android 需要 SDK/JDK，Windows 需要 Visual Studio。x64 模板默认不发布，
 需要时用 `--target-platform android-x64` 单独构建。
+
+### Flutter SDK：WebView 滚动优化（2026-12-27 核对）
+
+[flutter/flutter#195861](https://github.com/flutter/flutter/pull/195861)
+（`Defer TLHC PlatformViewWrapper frame post and avoid initial 1x1 buffer resize`，
+2026-11-05 合入 master）优化 Android Texture Layer Hybrid Composition 的
+`PlatformViewWrapper`：把平台视图的 `unlockCanvasAndPost` 延迟到当前 traversal 后，
+避免在 `performTraversals()` 内同步提交 RenderThread 帧；同时先按真实尺寸设置
+`ImageReader`，去掉创建时多余的 1×1 分配。PR 作者在 Pixel 9 上测得 WebView 滚动约
+70 fps → 120 fps；只影响 Android 的 TLHC 平台视图，对 Windows 无影响。
+
+合入核对：该 commit 不包含在本地固定的 Flutter 3.47.8、3.47.9、3.50.0–3.50.4
+稳定版中；当前（2026-12-21 发布的 3.50.4）仍是最新稳定版，包含它的最近预发布是
+3.51.0-0.x.pre / 3.52.0-0.x.pre（beta 3.52.0-0.2.pre 也已包含）。升级 Flutter 后可用
+`git -C <flutter-sdk> merge-base --is-ancestor 9d41d2b8cbf HEAD` 复核；在它进入
+稳定版前不要为这一项把模板发布切到 beta。
 
 本地存在模板时，`mio build` 会**优先使用本地目录**（`source: local`），不会联网。
 

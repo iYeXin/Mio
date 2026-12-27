@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "dev.mio.mio_shell"
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

@@ -10,6 +10,7 @@ import 'errors.dart';
 /// works on a platform that has no runtime permissions.
 enum MioPermission {
   notifications('notifications'),
+  microphone('microphone'),
   mediaImages('media.images'),
   mediaVideo('media.video'),
   mediaSave('media.save');
@@ -30,6 +31,11 @@ enum MioPermission {
 /// Outcome of a permission check or request.
 enum PermissionState {
   granted,
+
+  /// Android 14+ lets the user share only selected photos/videos. The app may
+  /// access those items, but not the whole library until the user grants full
+  /// access (by calling [MioPermissions.request] again).
+  limited,
 
   /// The user said no; asking again still shows the system dialog.
   denied,
@@ -71,6 +77,8 @@ class MioPermissions {
     switch (permission) {
       case MioPermission.notifications:
         return manifest.capabilityEnabled('notifications');
+      case MioPermission.microphone:
+        return manifest.capabilityEnabled('microphone');
       case MioPermission.mediaImages:
         return manifest.mediaReadIncludes('images');
       case MioPermission.mediaVideo:
@@ -78,6 +86,16 @@ class MioPermissions {
       case MioPermission.mediaSave:
         return manifest.mediaSaveEnabled;
     }
+  }
+
+  /// Same checks as the `permissions.*` bridge methods, usable inside the shell
+  /// (for example when WebView asks for audio-capture access).
+  Future<PermissionState> status(MioPermission permission) => _status(permission);
+
+  Future<PermissionState> request(MioPermission permission) => _request(permission);
+
+  Future<void> openSettings() async {
+    await _openSettings();
   }
 
   Future<Object?> call(String method, Map<String, dynamic> params) async {
@@ -178,13 +196,21 @@ class MioPermissions {
     switch (value) {
       case 'granted':
         return PermissionState.granted;
+      case 'limited':
+        return PermissionState.limited;
       case 'denied':
         return PermissionState.denied;
       case 'permanentlyDenied':
         return PermissionState.permanentlyDenied;
-      default:
-        // A platform that cannot answer is "no permission needed", not an error.
+      case 'notApplicable':
         return PermissionState.notApplicable;
+      default:
+        // Silently treating a malformed platform answer as "no permission
+        // needed" would let apps continue into a guaranteed failure.
+        throw MioApiException(
+          'PERMISSION_FAILED',
+          'Unexpected permission state from Android: ${value ?? 'missing'}',
+        );
     }
   }
 }

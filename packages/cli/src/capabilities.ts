@@ -1,5 +1,9 @@
 import type { AxmlDocument, AxmlElement, ManifestPlan } from "@iyexin/mio-android-tools";
-import type { MioCapabilities, MioConfig } from "./config.js";
+import {
+  FOREGROUND_SERVICE_TYPES,
+  type MioCapabilities,
+  type MioConfig,
+} from "./config.js";
 
 /**
  * Permissions the template declares that a capability set is allowed to prune.
@@ -15,10 +19,22 @@ const PRUNABLE_PERMISSIONS = [
   "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
   "android.permission.READ_MEDIA_IMAGES",
   "android.permission.READ_MEDIA_VIDEO",
+  // Android 14+ selected-photo/video access; paired with READ_MEDIA_*.
+  "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
   // Contributed by the open-file plugin; Mio does not expose audio reading.
   "android.permission.READ_MEDIA_AUDIO",
   "android.permission.READ_EXTERNAL_STORAGE",
   "android.permission.WRITE_EXTERNAL_STORAGE",
+  // Bluetooth Low Energy (flutter_blue_plus). Android 12+ uses SCAN/CONNECT;
+  // older releases use the legacy pair and location permission.
+  "android.permission.BLUETOOTH_SCAN",
+  "android.permission.BLUETOOTH_CONNECT",
+  "android.permission.BLUETOOTH",
+  "android.permission.BLUETOOTH_ADMIN",
+  "android.permission.ACCESS_FINE_LOCATION",
+  "android.permission.ACCESS_COARSE_LOCATION",
+  // Microphone capture requires a runtime prompt on every supported Android.
+  "android.permission.RECORD_AUDIO",
 ] as const;
 
 /** Components the template declares for the foreground service. */
@@ -73,17 +89,39 @@ export function manifestPlanFor(config: MioConfig): ManifestPlan | undefined {
     keep.add("android.permission.VIBRATE");
   }
 
+  if (capabilities.bluetooth === true) {
+    keep.add("android.permission.BLUETOOTH_SCAN");
+    keep.add("android.permission.BLUETOOTH_CONNECT");
+    keep.add("android.permission.BLUETOOTH");
+    keep.add("android.permission.BLUETOOTH_ADMIN");
+    keep.add("android.permission.ACCESS_FINE_LOCATION");
+    keep.add("android.permission.ACCESS_COARSE_LOCATION");
+    // The template carries the legacy maxSdkVersion attributes; add only the
+    // modern runtime permissions for a template built before BLE existed.
+    add.add("android.permission.BLUETOOTH_SCAN");
+    add.add("android.permission.BLUETOOTH_CONNECT");
+  }
+
+  if (capabilities.microphone === true) {
+    keep.add("android.permission.RECORD_AUDIO");
+    add.add("android.permission.RECORD_AUDIO");
+  }
+
   const read = capabilities.media?.read ?? [];
   if (read.includes("images")) {
     keep.add("android.permission.READ_MEDIA_IMAGES");
+    keep.add("android.permission.READ_MEDIA_VISUAL_USER_SELECTED");
     // Still needed on API <= 32, where the per-type permissions do not exist.
     keep.add("android.permission.READ_EXTERNAL_STORAGE");
     add.add("android.permission.READ_MEDIA_IMAGES");
+    add.add("android.permission.READ_MEDIA_VISUAL_USER_SELECTED");
   }
   if (read.includes("video")) {
     keep.add("android.permission.READ_MEDIA_VIDEO");
+    keep.add("android.permission.READ_MEDIA_VISUAL_USER_SELECTED");
     keep.add("android.permission.READ_EXTERNAL_STORAGE");
     add.add("android.permission.READ_MEDIA_VIDEO");
+    add.add("android.permission.READ_MEDIA_VISUAL_USER_SELECTED");
   }
 
   if (capabilities.media?.save === true) {
@@ -105,12 +143,18 @@ export function manifestPlanFor(config: MioConfig): ManifestPlan | undefined {
     add.add("android.permission.FOREGROUND_SERVICE");
     add.add(`android.permission.FOREGROUND_SERVICE_${permissionSuffix(type)}`);
   }
+  const foregroundServiceTypeMask =
+    type === undefined ? undefined : FOREGROUND_SERVICE_TYPES[type];
+  if (type !== undefined && foregroundServiceTypeMask === undefined) {
+    throw new Error(`Unsupported foreground service type: ${type}`);
+  }
 
   const remove = PRUNABLE_PERMISSIONS.filter((permission) => !keep.has(permission));
   return {
     permissionsToAdd: [...add].sort(),
     permissionsToRemove: [...remove],
     servicesToRemove,
+    ...(foregroundServiceTypeMask === undefined ? {} : { foregroundServiceTypeMask }),
   };
 }
 
@@ -164,6 +208,28 @@ export function verifyManifestPlan(document: AxmlDocument, plan: ManifestPlan): 
     if (stillThere) {
       throw new Error(
         `manifest plan failed: <service android:name="${wanted}"> is still declared after patching`,
+      );
+    }
+  }
+  if (plan.foregroundServiceTypeMask !== undefined) {
+    const service = (application?.children ?? []).find((child) => {
+      if (child.name !== "service") return false;
+      const className = attributeName(child);
+      return className !== undefined && className.endsWith("MioForegroundService");
+    });
+    if (service === undefined) {
+      throw new Error(
+        "manifest plan failed: MioForegroundService is missing after patching",
+      );
+    }
+    const attribute = service.attributes.find(
+      (entry) => entry.name === "foregroundServiceType",
+    );
+    if (attribute?.value.data !== plan.foregroundServiceTypeMask) {
+      throw new Error(
+        `manifest plan failed: foregroundServiceType is ${
+          attribute?.value.data ?? "missing"
+        }, expected ${plan.foregroundServiceTypeMask}`,
       );
     }
   }

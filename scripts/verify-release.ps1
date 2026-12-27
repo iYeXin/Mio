@@ -66,6 +66,7 @@ foreach ($doc in @(
   "README.md", "CHANGELOG.md", "LICENSE",
   "docs/api.md", "docs/api/app.md", "docs/api/files.md", "docs/api/platform.md",
   "docs/api/android.md", "docs/api/desktop.md", "docs/api/http.md", "docs/api/native.md",
+  "docs/api/tcp.md", "docs/api/pip.md", "docs/api/bluetooth.md",
   "docs/architecture.md", "docs/native-extensions.md",
   "docs/signing.md", "docs/release.md",
   "docs/template-maintenance.md", "docs/index.md", "docs/quickstart.md", "docs/configuration.md"

@@ -15,15 +15,15 @@ hero:
 
 features:
   - title: 一份代码，两端应用
-    details: 同一个 Web 项目构建成 Android APK 与 Windows 桌面应用，界面、逻辑和 API 调用完全一致。
+    details: 同一套 Web 代码构建成 Android APK 与 Windows 桌面应用；界面和业务逻辑复用，平台差异由能力检测处理。
   - title: 构建不需要原生工具链
-    details: 运行时由 Mio 提供并预编译，构建只做资源打包与签名。不需要安装 Flutter、Android Studio 或 Visual Studio。
+    details: Mio 提供预编译运行时，构建只需打包资源、处理清单与签名；开发应用无需安装 Flutter、Android Studio 或 Visual Studio。
   - title: 完整的应用 API
-    details: 文件、HTTP 与代理、通知、相册、剪贴板、托盘、窗口、分享与前台服务，按平台能力直接暴露。
+    details: 文件、网络、通知、权限、托盘、窗口、蓝牙、画中画与前台服务等，按平台能力直接暴露。
   - title: TypeScript 优先
-    details: 类型化的 @iyexin/mio-api、Vite 脚手架、Promise 化的调用与结构化错误码，编辑器里能直接补全。
+    details: 类型化的 @iyexin/mio-api、Vite 脚手架、Promise 调用与结构化错误码，编辑器可以直接补全。
   - title: 可以与原生代码协作
-    details: 需要时加载自己的 .so / .dll，调用导出函数、接收事件，在稳定的边界内做重活。
+    details: 可以把计算、编解码等任务交给自己的 .so / .dll，通过稳定的标量接口调用函数与传递事件。
   - title: 面向发布的构建
-    details: Android 自动对齐与签名并校验，Windows 支持 Authenticode 钩子，产物可以直接分发。
+    details: Android 自动对齐、签名并校验，Windows 可通过 signCommand 接入 Authenticode，产物可以直接用于分发。
 ---

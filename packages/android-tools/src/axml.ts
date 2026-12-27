@@ -73,6 +73,12 @@ export interface ManifestPlan {
   permissionsToRemove?: string[];
   /** `<application>` services to drop, by full class name or `.Class` suffix. */
   servicesToRemove?: string[];
+  /**
+   * Bitmask written to `<service android:foregroundServiceType>` for the
+   * template's MioForegroundService. Keeps the manifest type in sync with the
+   * type permission selected by the app's capability declaration.
+   */
+  foregroundServiceTypeMask?: number;
 }
 
 /** A typed attribute value: `data` is a string index for strings, else a number. */
@@ -638,12 +644,53 @@ function removeServices(document: AxmlDocument, names: readonly string[]): void 
   });
 }
 
+function setForegroundServiceType(document: AxmlDocument, mask: number): void {
+  const application = document.root.children.find((child) => child.name === "application");
+  if (application === undefined) {
+    throw new Error("cannot set foregroundServiceType: manifest has no <application>");
+  }
+  const services = application.children.filter((child) => {
+    if (child.name !== "service") return false;
+    const className = attributeString(findAttribute(child, "name"));
+    return className === "MioForegroundService" ||
+      className === ".MioForegroundService" ||
+      className?.endsWith(".MioForegroundService") === true;
+  });
+  if (services.length === 0) {
+    throw new Error("cannot set foregroundServiceType: MioForegroundService is not declared");
+  }
+  for (const service of services) {
+    const attribute = findAttribute(service, "foregroundServiceType");
+    if (attribute !== undefined) {
+      attribute.value = { type: TYPE_INT_DEC, data: mask >>> 0 };
+      attribute.rawValue = null;
+      continue;
+    }
+    const resourceId = document.resourceIds.get("foregroundServiceType");
+    if (resourceId === undefined) {
+      throw new Error(
+        "cannot add android:foregroundServiceType: this template's resource map has no id for it",
+      );
+    }
+    service.attributes.push({
+      namespace: ANDROID_NAMESPACE,
+      name: "foregroundServiceType",
+      resourceId,
+      rawValue: null,
+      value: { type: TYPE_INT_DEC, data: mask >>> 0 },
+    });
+  }
+}
+
 function applyManifestPlan(document: AxmlDocument, plan: ManifestPlan): void {
   const manifest = document.root;
   removePermissions(manifest, plan.permissionsToRemove ?? []);
   // Adds run after removals and after rebranding, so the names are used as given.
   for (const name of plan.permissionsToAdd ?? []) addPermission(document, manifest, name);
   removeServices(document, plan.servicesToRemove ?? []);
+  if (plan.foregroundServiceTypeMask !== undefined) {
+    setForegroundServiceType(document, plan.foregroundServiceTypeMask);
+  }
 }
 
 /**

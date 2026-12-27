@@ -17,10 +17,9 @@
 
 ## 视口与键盘
 
-Android 16（targetSdk 36）起系统强制 edge-to-edge：窗口就是整块屏幕，页面画到状态栏、刘海
-和导航栏下面，应用无法退出这个模式。窗口**不会**因为输入法弹出而改变大小
-（`adjustNothing`——否则平台视图每帧重排，键盘动画就会卡），所以页面需要自己知道
-"窗口多大、现在能看见多少、被系统盖住多少、键盘多高"。
+Android 16（targetSdk 36）起系统强制 edge-to-edge：窗口就是整块屏幕，页面需要处理
+状态栏、刘海和导航栏占用的区域。窗口不会因输入法弹出而改变大小（壳使用
+`adjustNothing`），因此页面需要分别知道窗口尺寸、可见区域、系统栏边距和键盘高度。
 
 `platform.viewport()` / `app.viewport` 把四件事**分开**给：
 
@@ -39,9 +38,8 @@ Android 16（targetSdk 36）起系统强制 edge-to-edge：窗口就是整块屏
 - `insets` 只描述系统栏和刘海遮住的量，**不含键盘**；
 - `ime` 只描述键盘，收起时为 0。
 
-不再有"高度里已经偷偷扣掉键盘"这种隐式行为，也不需要自己把 `insets` 和键盘高度相减。
-`visual.top` 恒为 0：壳不做平移（`adjustNothing`），保留该字段是为了和浏览器的
-`visualViewport.offsetTop` 对齐。
+`visual` 已扣除键盘高度，`insets` 不包含键盘。`visual.top` 恒为 0，保留该字段是为了与
+浏览器的 `visualViewport.offsetTop` 对齐。
 
 桥把这些数字镜像成 `<html>` 上的 CSS 变量（只在真正变化时写，一帧最多写一次）：
 
@@ -52,7 +50,7 @@ Android 16（targetSdk 36）起系统强制 edge-to-edge：窗口就是整块屏
 | `--mio-inset-top` / `-right` / `-bottom` / `-left` | `insets` |
 | `--mio-ime-height` | `ime.height` |
 
-变量只表达数据，不表达策略：要"键盘把底部元素顶起来"，自己写公式。
+这些变量只提供数据；把底部内容随键盘抬起等布局策略由页面实现。
 
 ### 三种常见布局
 
@@ -87,13 +85,13 @@ html, body { margin: 0; height: 100%; }
 }
 ```
 
-`padding` / `height` 不要跟着键盘每帧变：那是布局，会重排；只有 `transform` 和 `opacity`
-是合成器动画。
+避免在键盘动画的每一帧修改 `padding` / `height`，这些属性会触发布局重排；优先用
+`transform` / `opacity` 做合成器动画。
 
-在壳里**不要**再混用 `visualViewport`：它的时序和壳上报的不一致。真实浏览器里
-（`mio dev` 的预览，或没有视口桥的旧壳），bootstrap 退回到 `visualViewport` 填
-`--mio-ime-height` / `--mio-visual-*` / `--mio-layout-*`；安全区在浏览器里读不到，
-`--mio-inset-*` 保持未设置，由使用处的 `env()` 兜底。
+在 Mio 壳中请直接使用桥上报的视口数据，它已经覆盖安全区和输入法；在普通浏览器
+（或没有视口桥的旧壳）中，bootstrap 会退回使用 `visualViewport` 填写
+`--mio-ime-height` / `--mio-visual-*` / `--mio-layout-*`，`--mio-inset-*` 则保持
+未设置，由 `env()` 兜底。
 
 ### 系统栏
 
@@ -109,22 +107,21 @@ html, body { margin: 0; height: 100%; }
 深色图标（适合浅色背景）。
 
 启动时的默认值来自配置：`android.statusBar` 决定状态栏行为，`window.theme` 决定图标明暗
-（深色主题用浅色图标），页面不需要在加载后再补一次。运行时修改：
+（深色主题用浅色图标）。运行时修改：
 
 ```ts
 await platform.setSystemBars({ statusBar: "immersive" });
 ```
 
-**状态不会被保存**：`setSystemBars` 只作用于当前这次前台会话。应用退到后台再回到前台
-（或 Activity 因配置变化被重建）后，系统栏会回到启动配置，需要**重新调用一次**。
-做法：把设置抽成一个函数，在 `app.onLifecycle` 收到 `resumed` 时调用它。
+`setSystemBars` 只对当前前台会话生效。应用回到前台或 Activity 因配置变化重建后，
+系统栏会恢复启动配置，可在 `app.onLifecycle` 收到 `resumed` 时重新应用设置：
 
 ```ts
 async function applyBars() {
   await platform.setSystemBars({ statusBar: "immersive", statusBarIcons: "light" });
 }
 
-platform.onLifecycle((state) => {
+app.onLifecycle((state) => {
   if (state === "resumed") void applyBars();
 });
 ```

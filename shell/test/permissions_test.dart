@@ -80,7 +80,13 @@ void main() {
     final permissions = broker();
     final states = await call(permissions, 'permissions.status') as Map;
 
-    expect(states.keys, containsAll(<String>['notifications', 'media.images', 'media.video', 'media.save']));
+    expect(states.keys, containsAll(<String>[
+      'notifications',
+      'microphone',
+      'media.images',
+      'media.video',
+      'media.save',
+    ]));
     expect(states['notifications'], 'granted');
     expect(states['media.images'], 'denied');
   });
@@ -119,6 +125,62 @@ void main() {
     expect(images, {'state': 'denied'});
     expect(video, {'state': 'notApplicable'});
     expect(calls, <String>['permissions.status']);
+  });
+
+  test('microphone requires an explicit capability and routes to the runtime channel', () async {
+    final enabled = broker(capabilities: const <String, Object?>{'microphone': true});
+    expect(
+      await call(enabled, 'permissions.status', {'name': 'microphone'}),
+      {'state': 'denied'},
+    );
+    expect(
+      await call(enabled, 'permissions.request', {'name': 'microphone'}),
+      {'state': 'permanentlyDenied'},
+    );
+    expect((calls.last), 'permissions.request');
+
+    calls.clear();
+    final disabled = broker(capabilities: const <String, Object?>{});
+    expect(disabled.declared(MioPermission.microphone), isFalse);
+    expect(
+      await call(disabled, 'permissions.request', {'name': 'microphone'}),
+      {'state': 'notApplicable'},
+    );
+    expect(calls, isEmpty);
+  });
+
+  test('limited Android 14 photo access is not reported as denied', () async {
+    handle((call) async {
+      if (call.method == 'permissions.status' || call.method == 'permissions.request') {
+        return {'state': 'limited'};
+      }
+      return null;
+    });
+    final permissions = broker(capabilities: const <String, Object?>{
+      'media': <String, Object?>{
+        'read': <String>['images'],
+      },
+    });
+    expect(
+      await call(permissions, 'permissions.status', {'name': 'media.images'}),
+      {'state': 'limited'},
+    );
+    expect(
+      await call(permissions, 'permissions.request', {'name': 'media.images'}),
+      {'state': 'limited'},
+    );
+  });
+
+  test('an unexpected platform permission state is PERMISSION_FAILED, not notApplicable', () async {
+    handle((call) async => {'state': 'something-new'});
+    await expectLater(
+      call(broker(), 'permissions.status', {'name': 'microphone'}),
+      throwsA(
+        isA<MioApiException>()
+            .having((error) => error.code, 'code', 'PERMISSION_FAILED')
+            .having((error) => error.message, 'message', contains('something-new')),
+      ),
+    );
   });
 
   test('platforms without runtime permissions report notApplicable', () async {

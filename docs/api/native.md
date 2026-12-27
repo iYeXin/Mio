@@ -36,6 +36,13 @@ const started = await nativeApi.start(lib.handle, '{"level":"info"}');
 （Windows），`<abi>` 是 `arm64`、`x64`、`arm`、`x86` 之一。首次 `load` 时解压到应用
 数据目录再加载；同一进程内重复 `load` 返回同一个 handle。
 
+```text
+dist/native/
+  arm64-v8a/libdemo.so     # Android arm64
+  x86_64/libdemo.so        # Android x64（模拟器）
+  x64/demo.dll             # Windows
+```
+
 可运行的示例见
 [examples/native-demo](https://github.com/iYeXin/Mio/tree/main/examples/native-demo)。
 
@@ -78,3 +85,10 @@ int32_t mio_start(mio_sink_fn sink, const char* config);
 ```c
 void mio_event(int32_t event, int64_t a, int64_t b, double c);
 ```
+
+## 运行时约束
+
+- 每个库有常驻执行上下文，`call` 依次执行，不阻塞界面；
+- 库驻留到应用退出，不支持热替换；
+- 原生代码崩溃会结束整个应用；需要隔离时可将重活交给独立进程（Windows 可用 `processApi`）；
+- `mio dev` 不加载原生库：开发模式没有应用归档，`nativeApi` 返回 `NATIVE_UNAVAILABLE`。

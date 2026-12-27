@@ -16,7 +16,6 @@
 
 | 字段 | 含义 |
 |---|---|
-| `dev` | 页面来自 dev server，没有应用归档（`nativeApi` 因此不可用） |
 | `features.native` | `nativeApi` 可用 |
 | `features.process` | `processApi` 可用（Windows） |
 | `features.window` | 窗口控制可用 |
@@ -26,12 +25,17 @@
 | `features.storage` | 存储权限查询可用（Android，且声明了 `media.read`） |
 | `features.tray` | 托盘可用（Windows） |
 | `features.tcp` | 原始 TCP 连接可用（Android、Windows） |
+| `features.dataPlane` | 二进制数据通道可用 |
+| `features.pip` | 画中画能力可用（Android；实际设备支持还需 `pip.supported()`） |
+| `features.bluetooth` | BLE API 可用（Android、Windows；仍需 `ble.supported()` 与实际适配器状态） |
 | `features.share` | 系统分享可用 |
+
+顶层的 `dev` 表示页面来自 dev server、没有应用归档（此时 `nativeApi` 不可用）。
 
 `capabilities` 是构建时写进归档的能力声明（`mio.config.json` 的 `capabilities`）：
 
-- **不写**该字段时它不出现，`features` 报告平台默认能力，行为与旧版本一致；
-- **写了**就是权威：声明里没有的能力会在构建时从 APK 清单里裁掉，这里也不再报告可用。
+- 不写该字段时它不出现，`features` 报告平台默认能力；
+- 写了该字段时以声明为准：未声明的能力会从 APK 清单中裁掉，对应的 feature 为 `false`。
   例如 `capabilities: {}` 会让 `features.notify` 与 `features.storage` 都是 `false`。
 
 ## 返回键
@@ -39,11 +43,11 @@
 Android 的返回键由应用决定，顺序是：
 
 1. 壳发 `app.backPressed`（带 `canGoBack`），页面在 400 ms 内调用 `app.consumeBack()`
-   表示已处理，壳不再做任何事；
+   表示已处理，壳跳过后续默认处理；
 2. 未处理时，如果当前地址不是应用入口，壳在 WebView 历史里后退；
 3. 两者都不成立，壳退出应用。
 
-框架不弹“再按一次退出”这样的提示；需要的话应用自己实现：
+框架不提供“再按一次退出”提示；需要的应用可以自行实现：
 
 ```ts
 Mio.on("app.backPressed", () => {
@@ -65,13 +69,12 @@ Mio.on("app.backPressed", () => {
 
 平台差异：
 
-- **Android 没有"可写路径"**：Storage Access Framework 只给 URI，必须当场写入。所以
-  Android 上 `saveFile` 抛 `UNSUPPORTED`，`saveBytes` 才是可用的保存方式；
+- Android 上保存文件通过 Storage Access Framework 完成，只支持当场写入：
+  `saveFile` 抛 `UNSUPPORTED`，请使用 `saveBytes`；
 - `saveBytes` 的字节经桥以 base64 传输，**上限 32 MB**，适合文档和图片。大文件先
   `fs.save` 进沙箱，再用 `share.file` 交给系统；
-- **Android 没有可用的目录句柄**：`openDirectory` 返回的是 `content://` 树 URI，任何
-  `fs.*` 都读不了，所以它在 Android 上抛 `UNSUPPORTED`；需要目录内容就逐个 `openFiles`；
-- 所有对话框失败（含平台实现缺失）都抛 `DIALOG_FAILED`，不再泄漏底层异常。
+- Android 上 `openDirectory` 抛 `UNSUPPORTED`；需要多个文件时用 `openFiles`；
+- 对话框失败统一抛 `DIALOG_FAILED`。
 
 `openFile` / `openFiles` 返回的路径自动获得 `fs` 读写授权；`saveBytes` 桌面端写入的
 文件同样会获得授权。

@@ -7,6 +7,25 @@ export type AndroidAbi = "universal" | "arm64" | "x64";
 export type StartupTheme = "system" | "light" | "dark";
 
 /**
+ * Android foreground-service types Mio can safely declare. Each value is the
+ * platform bitmask (`ServiceInfo.FOREGROUND_SERVICE_TYPE_*`) and every entry
+ * except dataSync has a matching `FOREGROUND_SERVICE_*` permission.
+ */
+export const FOREGROUND_SERVICE_TYPES: Readonly<Record<string, number>> = {
+  dataSync: 1,
+  mediaPlayback: 2,
+  phoneCall: 4,
+  location: 8,
+  connectedDevice: 16,
+  mediaProjection: 32,
+  camera: 64,
+  microphone: 128,
+  health: 256,
+  remoteMessaging: 512,
+  specialUse: 0x40000000,
+};
+
+/**
  * How a system bar behaves.
  *
  * `visible` is the normal bar; `hidden` hides it but a swipe from the edge
@@ -28,6 +47,10 @@ export type Themed<T> = T | { light?: T; dark?: T };
 export interface MioCapabilities {
   /** System notifications; adds the Android 13+ runtime permission. */
   notifications?: boolean;
+  /** Bluetooth Low Energy scanning/connection permissions (Android). */
+  bluetooth?: boolean;
+  /** Microphone capture (`RECORD_AUDIO`, Android runtime permission). */
+  microphone?: boolean;
   media?: {
     /** Gallery read access; each type adds its per-media permission. */
     read?: Array<"images" | "video">;
@@ -290,6 +313,12 @@ function assertCapabilities(value: unknown): void {
   ) {
     throw new Error("Invalid capabilities.notifications: expected a boolean");
   }
+  if (capabilities.bluetooth !== undefined && typeof capabilities.bluetooth !== "boolean") {
+    throw new Error("Invalid capabilities.bluetooth: expected a boolean");
+  }
+  if (capabilities.microphone !== undefined && typeof capabilities.microphone !== "boolean") {
+    throw new Error("Invalid capabilities.microphone: expected a boolean");
+  }
   const media = capabilities.media;
   if (media !== undefined) {
     if (typeof media !== "object" || media === null || Array.isArray(media)) {
@@ -311,8 +340,16 @@ function assertCapabilities(value: unknown): void {
     if (typeof foreground !== "object" || foreground === null || Array.isArray(foreground)) {
       throw new Error("Invalid capabilities.foreground: expected true or { type }");
     }
-    if (foreground.type !== undefined && typeof foreground.type !== "string") {
-      throw new Error("Invalid capabilities.foreground.type: expected a string");
+    if (foreground.type !== undefined) {
+      if (typeof foreground.type !== "string") {
+        throw new Error("Invalid capabilities.foreground.type: expected a string");
+      }
+      if (!(foreground.type in FOREGROUND_SERVICE_TYPES)) {
+        throw new Error(
+          `Invalid capabilities.foreground.type: ${foreground.type} ` +
+            `(expected one of ${Object.keys(FOREGROUND_SERVICE_TYPES).join(", ")})`,
+        );
+      }
     }
   }
 }

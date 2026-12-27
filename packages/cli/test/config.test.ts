@@ -104,6 +104,8 @@ test("rejects malformed capabilities", async () => {
   const cases: Array<[unknown, RegExp]> = [
     ["yes", /Invalid capabilities: expected an object/],
     [{ notifications: "yes" }, /Invalid capabilities\.notifications/],
+    [{ bluetooth: "yes" }, /Invalid capabilities\.bluetooth/],
+    [{ microphone: "yes" }, /Invalid capabilities\.microphone/],
     [{ media: { read: ["audio"] } }, /Invalid capabilities\.media\.read/],
     [{ media: { save: "yes" } }, /Invalid capabilities\.media\.save/],
     [{ foreground: { type: 5 } }, /Invalid capabilities\.foreground\.type/],
@@ -118,4 +120,3 @@ test("rejects malformed capabilities", async () => {
     }
   }
 });
-

@@ -3,6 +3,59 @@
 本文件记录 Mio 的对外变更。版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)；
 `MIO_API_VERSION`（桥契约）与 CLI 版本分开演进，见 [docs/release.md](docs/release.md)。
 
+## 3.0.0 — 2026-12-27
+
+- **权限系统增强与麦克风权限**：新增 `capabilities.microphone`（构建时保留/裁剪
+  `RECORD_AUDIO`）和 `permissions.*("microphone")` 运行时申请；APK 清单同步加入
+  `READ_MEDIA_VISUAL_USER_SELECTED`，`permissions.status` 在 Android 14+ 部分相册
+  授权时返回新状态 `limited`。`permanentlyDenied` 结果会被记住，页面刷新/重启后
+  `status` 也能识别并避免重复弹窗；原生层校验实际清单声明，未知平台状态改为
+  `PERMISSION_FAILED`，请求队列在 Activity 销毁或弹窗调用失败时不再永久挂起。
+  **注意**：现有权限仍通过统一的 Android 原生队列处理，没有整体替换为
+  `permission_handler`（其 13.x 的 `photos`/`videos` 在 Android 12 及以下需要额外的
+  `storage` 分支，`storage` 又同时请求读写权限，无法保持 Mio 已有的版本映射与裁剪语义）。
+- **新增 PiP API（Android）**：`pip.supported/info/start/stop/onState`。PiP 窗口由
+  `simple_pip_mode` 插件管理，内容不取自 WebView：页面通过统一二进制数据通道发送
+  固定尺寸 RGBA 帧（支持 Canvas、Video、`canvas.captureStream()` 媒体流自动采样，
+  也支持手动 `writeFrame`），Android Flutter 根用 `RawImage` 渲染并覆盖 WebView。
+  Windows 暂不支持，会明确返回 `PIP_UNSUPPORTED`。
+- **PiP 交互与控制增强**：`pip.start` 支持系统操作按钮预设（`media` / `mediaOnlyPause`
+  / `mediaLive` / `mediaWithSeek10`）与播放状态；新增 `pip.update`、`session.update`
+  （运行中更新比例、无缝缩放、按钮布局与播放/暂停图标）、`pip.onAction` 系统按钮
+  回调、`pip.onError` 帧错误事件与自动采样泵 `onError`。Android 12+ 的比例/布局更新
+  实时生效，低版本在下一次进入时生效。
+- **新增 BLE API（flutter_blue_plus 2.3.17）**：`ble.supported/info/startScan/stopScan/
+  devices/connected/connect/disconnect/discover/read/write/setNotify/requestMtu/
+  readRssi`，以及 `ble.adapterState/scanResult/scanState/connection/value/error`
+  事件。支持 Android 与 Windows（WinRT），GATT 值以 `Uint8Array` 读写，支持
+  通知/指示、重复 UUID 的 `instanceId` 消歧、MTU 与 RSSI。新增
+  `capabilities.bluetooth`（模板清单带 Android 12+ 与旧版 BLE 权限，声明能力集时自动
+  保留/裁剪）。**注意**：flutter_blue_plus 2.x 对营利性使用要求商业许可，
+  `ble.connect` 强制显式传入 `license: "nonprofit" | "commercial"`。
+- **完善 Android 前台服务**：`capabilities.foreground.type` 从配置一路写进 APK 清单的
+  `<service android:foregroundServiceType>` 位掩码与 `startForeground` 类型参数；
+  支持 dataSync/mediaPlayback 等类型，修复只加权限但清单仍固定 dataSync 的问题。
+  服务改为 `START_NOT_STICKY`，补充 Android 15+ `onTimeout` 自停、通知类别/立即显示，
+  并在非 Android 上先返回 `UNSUPPORTED` 再检查配置声明。
+- **统一二进制数据面（桥契约 3.0.0）**：控制面继续使用 JSON-RPC over WebSocket，新增
+  独立的多路复用二进制 WebSocket lane（`interactive` / `bulk`）。每条逻辑通道是有序
+  字节流，使用 `MIO1` 16 字节帧头；credit、ready、reset、done 仍在控制 WebSocket 上，
+  避免被暂停的数据连接阻塞。接收方在消费者真正处理完一块后才归还窗口。
+- **进程 stdio 迁移**：`processApi.spawn` 现在返回 `ProcessHandle`，提供标准
+  `ReadableStream` 的 `stdout` / `stderr`、带 credit 背压的 `stdin` 和 `exited`。
+  移除了 `process.write` / `process.closeStdin` / `onStdout` / `onStderr` 及
+  `process.stdout` / `process.stderr` 的 base64 事件。
+- **HTTP 服务正文迁移**：`http.serve` 的每个请求体、响应体都走二进制通道；
+  `http.respond` 支持字符串、字节缓冲、Blob、ReadableStream 和异步可迭代体，
+  新增 `http.onRequestStream` 以流式消费请求体；旧的 `bodyBase64` 事件移除。
+- **文件正文迁移**：沙箱 `fs.readText` / `writeText` / `appendText` 改为
+  `fs.openReadChannel` / `fs.openWriteChannel` 的流式封装；随机范围读、原子写和消费者
+  背压不再经过控制 WebSocket。DOM 直接使用的 `fs.url` / blob HTTP 边缘继续保留。
+- 新增 `app.info().features.dataPlane`、`window.Mio.channels`；增加二进制帧、双向 credit、
+  取消、lane 断开重置的 Dart/JS 测试与 `http.serve` 双工集成测试。
+- 本次为破坏性桥变更：CLI/包版本与 API 契约一起提升到 `3.0.0`；旧壳不再与新 SDK
+  混用，模板需随新版本一起重建、发布。
+
 ## 2.1.0 — 2026-12-18
 
 - **新增 `tcp` 命名空间（桥契约 2.1.0）**：页面直接控制原始 TCP 连接。控制调用

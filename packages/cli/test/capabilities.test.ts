@@ -27,9 +27,17 @@ const ALL_PRUNABLE = [
   "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
   "android.permission.READ_MEDIA_IMAGES",
   "android.permission.READ_MEDIA_VIDEO",
+  "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
   "android.permission.READ_MEDIA_AUDIO",
   "android.permission.READ_EXTERNAL_STORAGE",
   "android.permission.WRITE_EXTERNAL_STORAGE",
+  "android.permission.BLUETOOTH_SCAN",
+  "android.permission.BLUETOOTH_CONNECT",
+  "android.permission.BLUETOOTH",
+  "android.permission.BLUETOOTH_ADMIN",
+  "android.permission.ACCESS_FINE_LOCATION",
+  "android.permission.ACCESS_COARSE_LOCATION",
+  "android.permission.RECORD_AUDIO",
 ];
 
 test("no capabilities keeps the template untouched", () => {
@@ -76,6 +84,7 @@ test("media read keeps the per-type permissions plus the legacy one", () => {
   for (const permission of [
     "android.permission.READ_MEDIA_IMAGES",
     "android.permission.READ_MEDIA_VIDEO",
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
   ]) {
     assert.ok(!plan.permissionsToRemove.includes(permission), `${permission} should stay`);
     assert.ok(plan.permissionsToAdd.includes(permission), `${permission} should be re-added`);
@@ -113,6 +122,7 @@ test("foreground true keeps the service and its dataSync permissions", () => {
   assert.deepEqual(plan.servicesToRemove, []);
   assert.ok(!plan.permissionsToRemove.includes("android.permission.FOREGROUND_SERVICE"));
   assert.ok(!plan.permissionsToRemove.includes("android.permission.FOREGROUND_SERVICE_DATA_SYNC"));
+  assert.equal(plan.foregroundServiceTypeMask, 1);
 });
 
 test("a foreground type maps to its own manifest permission", () => {
@@ -121,6 +131,7 @@ test("a foreground type maps to its own manifest permission", () => {
     capabilities: { foreground: { type: "mediaPlayback" } },
   })!;
   assert.ok(plan.permissionsToAdd.includes("android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"));
+  assert.equal(plan.foregroundServiceTypeMask, 2);
   assert.ok(
     plan.permissionsToRemove.includes("android.permission.FOREGROUND_SERVICE_DATA_SYNC"),
     "the template's dataSync permission is not implied by mediaPlayback",
@@ -139,6 +150,61 @@ test("foregroundType normalises the shorthand", () => {
   assert.equal(foregroundType({}), "dataSync");
   assert.equal(foregroundType({ type: "  " }), "dataSync");
   assert.equal(foregroundType({ type: "camera" }), "camera");
+});
+
+test("bluetooth keeps the modern and legacy BLE permission sets", () => {
+  const plan = manifestPlanFor({ ...base, capabilities: { bluetooth: true } })!;
+  for (const permission of [
+    "android.permission.BLUETOOTH_SCAN",
+    "android.permission.BLUETOOTH_CONNECT",
+    "android.permission.BLUETOOTH",
+    "android.permission.BLUETOOTH_ADMIN",
+    "android.permission.ACCESS_FINE_LOCATION",
+  ]) {
+    assert.ok(plan.permissionsToAdd.includes(permission) || !plan.permissionsToRemove.includes(permission));
+    assert.ok(!plan.permissionsToRemove.includes(permission), `${permission} should be kept`);
+  }
+  assert.ok(plan.permissionsToAdd.includes("android.permission.BLUETOOTH_SCAN"));
+  assert.ok(plan.permissionsToAdd.includes("android.permission.BLUETOOTH_CONNECT"));
+});
+
+test("microphone keeps and adds RECORD_AUDIO only when declared", () => {
+  const enabled = manifestPlanFor({ ...base, capabilities: { microphone: true } })!;
+  assert.ok(!enabled.permissionsToRemove.includes("android.permission.RECORD_AUDIO"));
+  assert.ok(enabled.permissionsToAdd.includes("android.permission.RECORD_AUDIO"));
+
+  const disabled = manifestPlanFor({
+    ...base,
+    capabilities: { media: { read: ["images"] } },
+  })!;
+  assert.ok(disabled.permissionsToRemove.includes("android.permission.RECORD_AUDIO"));
+});
+
+test("media read keeps Android 14 selected-media access", () => {
+  const plan = manifestPlanFor({
+    ...base,
+    capabilities: { media: { read: ["images"] } },
+  })!;
+  assert.ok(!plan.permissionsToRemove.includes(
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+  ));
+  assert.ok(plan.permissionsToAdd.includes(
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+  ));
+});
+
+test("declaring capabilities without bluetooth prunes BLE permissions", () => {
+  const plan = manifestPlanFor({ ...base, capabilities: { media: { read: ["images"] } } })!;
+  for (const permission of [
+    "android.permission.BLUETOOTH_SCAN",
+    "android.permission.BLUETOOTH_CONNECT",
+    "android.permission.BLUETOOTH",
+    "android.permission.BLUETOOTH_ADMIN",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+  ]) {
+    assert.ok(plan.permissionsToRemove.includes(permission), `${permission} should be pruned`);
+  }
 });
 
 // ---------------------------------------------------------------- integration

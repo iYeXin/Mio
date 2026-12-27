@@ -312,6 +312,23 @@ test("a capability plan removes the foreground service by simple name", () => {
   assert.ok(app.children.some((child) => child.name === "provider"));
 });
 
+test("a capability plan writes the foreground service type bitmask", () => {
+  const patched = decodeAxml(
+    patchManifestAxml(fixture, {
+      packageName: "dev.mio.mio_shell",
+      plan: { foregroundServiceTypeMask: 2 },
+    }),
+  );
+  const service = application(patched)!.children.find(
+    (child) =>
+      child.name === "service" && text(child, "name")?.endsWith("MioForegroundService") === true,
+  );
+  assert.ok(service, "MioForegroundService should still be present");
+  const type = attribute(service, "foregroundServiceType");
+  assert.equal(type?.value.type, 0x10, "the value must be a typed integer, not a string");
+  assert.equal(type?.value.data, 2);
+});
+
 test("adding an attribute the resource map does not know is a build error", () => {
   const stripped = decodeAxml(fixture);
   stripped.resourceIds.delete("name");

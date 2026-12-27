@@ -6,8 +6,8 @@ Mio 有三个独立演进的版本号：
 
 | 版本 | 位置 | 含义 |
 |---|---|---|
-| `MIO_CLI_VERSION` | 各 `package.json`（`packages/cli/src/constants.ts` 从它派生） | CLI 与 npm 包的版本，当前 `2.1.0` |
-| `MIO_API_VERSION` | `packages/cli/src/constants.ts`、`shell/lib/src/api.dart`、`@iyexin/mio-api` | 桥契约版本，当前 `2.1.0` |
+| `MIO_CLI_VERSION` | 各 `package.json`（`packages/cli/src/constants.ts` 从它派生） | CLI 与 npm 包的版本，当前 `3.0.0` |
+| `MIO_API_VERSION` | `packages/cli/src/constants.ts`、`shell/lib/src/api.dart`、`@iyexin/mio-api` | 桥契约版本，当前 `3.0.0` |
 | `mioTemplateVersion` | `shell/lib/src/api.dart` | 壳模板版本 |
 
 规则：
@@ -63,14 +63,17 @@ git tag -a v0.1.0 -m "Mio 0.1.0"
 git push --follow-tags
 ```
 
-标签名与 CLI 版本一致（当前是 `v2.1.0`），CHANGELOG 用同一节。
+标签名与 CLI 版本一致（当前是 `v3.0.0`），CHANGELOG 用同一节。
 
-## 当前状态（2.1.0）
+## 当前状态（3.0.0）
 
-- 版本：CLI / API 包 `2.1.0`，桥契约 `2.1.0`；
+- 版本：CLI / API 包 `3.0.0`，桥契约 `3.0.0`；
+- 通信层：控制 WebSocket（JSON-RPC）+ 二进制数据 WebSocket lane；进程 stdio、`http.serve`
+  请求/响应体和沙箱文件正文走统一的 `MIO1` 通道；
 - 模板：universal ≈ 54 MB、arm64 ≈ 19 MB、Windows 目录 ≈ 29 MB，全部由 release 工作流同批构建；
-- 测试：`flutter test` 113、CLI 19、android-tools 24（其中 6 个需要本机 Android SDK，
-  没有时跳过），端到端 18/18（Windows 11 + Android 12，2026-11-07 的记录）；
+- 测试：`flutter test` 249；Node 侧 API 29、CLI 47（3 个缺本地模板时跳过）、
+  android-tools 36（9 个缺 Android SDK 时跳过）。端到端 18/18 是 2026-11-07 的旧记录，
+  本次通信层改动后需在重建模板后用真机/Windows 桌面复测；
 - npm 包：`@iyexin/mio-cli`、`@iyexin/mio-api`、`@iyexin/mio-android-tools`，均已去掉
   `private`、补齐 `files` / `license` / `repository`；CLI 包只含 `dist` 与 web 脚手架，
   模板作为 Release 资产不随包分发。

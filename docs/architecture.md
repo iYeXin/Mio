@@ -72,6 +72,7 @@ Dev 模式：shell 读取 `MIO_DEV_URL`（Windows）或 `mio.devUrl` intent extr
 路由：
 
 - `/__mio__/rpc`：WebSocket 升级（token + Origin 校验）；
+- `/__mio__/data`：多路复用二进制数据 lane 升级（一次性 ticket + Origin 校验，只收二进制帧）；
 - `/__mio__/bootstrap.js`：从 asar 读取；
 - `/__mio__/blob`：二进制读写（token 或 ticket 校验、Range、流式写盘）；
 - `/__mio__/health`：健康检查；
@@ -100,6 +101,12 @@ base64 放大，也不会让大 payload 阻塞 WebSocket 解析。
 - asar 路径标准化，拒绝 `..` / 绝对路径 / link / unpacked；
 - 静态响应加 `X-Content-Type-Options: nosniff` 等头。
 
+控制面与数据面分离：控制连接只走 JSON-RPC（含打开资源、credit、reset、done 等小消息），
+数据连接只走 `MIO1` 二进制帧（DATA / END）。同一 lane 上可以多路复用多条逻辑通道，
+每条逻辑通道是有序字节流，两个方向各有 credit 窗口；接收方只在消费者处理完一块后
+通过控制 WebSocket 归还 credit。这样大块正文不会占用控制连接，回执也不会被已暂停的
+数据连接阻塞。详细帧格式和底层方法见 [api.md](api.md#二进制数据通道)。
+
 ## 6. WebSocket 桥
 
 JSON-RPC 2.0：
@@ -121,13 +128,30 @@ JSON-RPC 2.0：
 - 30 秒调用超时；
 - `window.Mio` 挂载；
 - 事件订阅/取消。
+- 二进制数据客户端：按需打开 `interactive` / `bulk` lane、通道注册、credit 流控、
+  END/reset/done 处理；控制连接断开时重置全部通道，不做透明重放。
 
 `@iyexin/mio-api` 负责类型和命名空间封装，不重复实现 transport。
 
+### 统一通道的数据路径
+
+| 场景 | 数据路径 |
+|---|---|
+| 进程 stdout / stderr / stdin | `interactive` lane 上三条单向字节通道；退出/错误元数据走控制事件 |
+| `http.serve` 请求体 | 壳从 `HttpRequest` 读块，按页面窗口写入 `bulk` 通道 |
+| `http.serve` 响应体 | 页面写 `bulk` 通道，壳消费后写入 `HttpResponse`，END 后关闭响应 |
+| 沙箱文件读写/追加 | `bulk` lane 的范围读或原子写通道；SDK 的文本 API 是它的封装 |
+| DOM 资源（`<img>`/`<video>`/下载） | 保留 HTTP blob 边缘，带 ticket 与 Range；不强行改成 WebSocket |
+
+通道原语只有一种：带 credit 的有序字节流。随机访问由资源层 `openRead(offset, length)`
+表达，每次打开得到一个普通字节流；HTTP body、进程管道和文件不需要各自维护一套传输。
+
 ## 7. 已知取舍
 
-- 二进制 API 用 base64，而不是 binary frame；协议没有破坏，后续可加；
-- 文件字节额外走 HTTP blob 端点（流式 + Range），JSON-RPC 只传控制消息；
+- 应用自用的正文统一走二进制数据通道，不再以 base64 穿过 JSON-RPC；DOM 直接消费的
+  文件资源保留 HTTP blob 边缘（ticket + Range），底层复用同一资源读取内核；
+- 数据 lane 当前是少量复用的 WebSocket，而不是每条连接一条；连接断开时通道重置，
+  不做透明重放（TCP 等有状态流需由应用重新建立）；
 - 错误对象同时带数字 `code`（JSON-RPC 合规）与符号 `mioCode`，页面侧用符号码分支；
 - Flutter 模板包含完整引擎，Android universal APK 约 53.6 MB；
 - 模板 API 变更需要发新模板；应用 asar 与模板 API 通过 `apiVersion` 对接；
@@ -138,4 +162,4 @@ JSON-RPC 2.0：
 - Windows Authenticode 通过 `windows.signCommand` 钩子接入外部签名工具，不内置证书。
 
 范围：一个 WebView、一层桥、按需加载原生库。需要插件生态或大规模原生集成时，直接用
-原生或 Flutter。细节见 [native-extensions.md](native-extensions.md)。
+原生或 Flutter。细节见 [原生库 API](api/native.md)。

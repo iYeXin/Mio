@@ -89,17 +89,13 @@
 ```
 
 开屏图在构建时复制进应用归档，启动时由壳直接显示：服务绑定、端口占用重试和
-WebView 加载期间都保持，页面加载完成后再切到页面；只要 `splashBackground`
-（或 `backgroundColor`）也可以，相当于纯色开屏，不会出现白屏或系统加载圈。
-图片建议不超过 12 MB。
+WebView 加载期间保持显示，页面加载完成后再切到页面。只设置 `splashBackground`
+（或 `backgroundColor`）也可以得到纯色开屏。图片建议不超过 12 MB。
 
-`theme` 决定启动时用哪一张：`system` 按系统亮度选，`light` / `dark` 固定。因为开屏图
-出现在页面代码之前，页面没法自己按主题换图，所以这件事由配置和壳完成；同时壳会用同一个
-主题值决定状态栏图标的明暗，页面拿到 `__MIO__.theme` 后可以直接渲染与其一致的配色。
-
-`theme` 固定为 `dark` / `light` 时，Android 12+ 会通过应用夜间模式把页面里的
-`prefers-color-scheme` 也切过去，两者不会打架；Android 11 及更早没有这个接口，壳只保证
-开屏图和状态栏图标，页面需要一致时读 `__MIO__.theme`。
+`theme` 决定启动时用哪张开屏图，以及状态栏图标的明暗：`system` 跟随系统亮度，
+`light` / `dark` 固定。页面可通过 `__MIO__.theme` 读取启动主题。`theme` 固定为
+`dark` / `light` 时，Android 12+ 同时切换应用夜间模式，使 `prefers-color-scheme`
+与开屏图一致；Android 11 及更早需页面自行读取 `__MIO__.theme`。
 
 ## web
 
@@ -137,13 +133,15 @@ WebView 加载期间都保持，页面加载完成后再切到页面；只要 `s
 
 ## capabilities
 
-声明应用真正需要的能力。**只有写了这个字段才会裁剪**；不写时模板原样保留，旧项目行为不变。
+声明应用需要的能力。声明后构建会按能力裁剪 APK 清单；不写该字段时保留模板默认值。
 
 ```json
 {
   "capabilities": {
     "notifications": true,
+    "microphone": true,
     "media": { "read": ["images", "video"], "save": true },
+    "bluetooth": true,
     "foreground": { "type": "dataSync" }
   }
 }
@@ -151,18 +149,20 @@ WebView 加载期间都保持，页面加载完成后再切到页面；只要 `s
 
 | 字段 | 效果 |
 |---|---|
-| `notifications` | 保留并确保 `POST_NOTIFICATIONS` 存在 |
-| `media.read` | `"images"` / `"video"` 对应 `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`；同时保留 `READ_EXTERNAL_STORAGE`（API ≤ 32 才需要） |
+| `notifications` | 保留 `POST_NOTIFICATIONS` |
+| `bluetooth` | 保留 `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`，以及 Android 11 及以下需要的 `BLUETOOTH` / `BLUETOOTH_ADMIN` / `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` |
+| `microphone` | 保留 `RECORD_AUDIO`；首次采集前通过 `permissions.request("microphone")` 申请运行时授权 |
+| `media.read` | `"images"` / `"video"` 对应 `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`，并保留 `READ_MEDIA_VISUAL_USER_SELECTED`（Android 14+ 部分访问）及 `READ_EXTERNAL_STORAGE`（API ≤ 32） |
 | `media.save` | `minSdk < 29` 时保留 `WRITE_EXTERNAL_STORAGE`；29+ 不需要权限 |
-| `foreground` | 保留 `FOREGROUND_SERVICE` 与同类型权限，保留 `<service>`；`true` 等价于 `{ "type": "dataSync" }` |
+| `foreground` | 保留 `FOREGROUND_SERVICE` 与同类型权限，保留 `<service>` 并把其 `foregroundServiceType` 写成同类型位掩码；`true` 等价于 `{ "type": "dataSync" }`；支持 `dataSync` / `mediaPlayback` / `phoneCall` / `location` / `connectedDevice` / `mediaProjection` / `camera` / `microphone` / `health` / `remoteMessaging` / `specialUse` |
 
 规则：
 
-- 只处理"已知可裁剪"的权限（通知、媒体、前台服务）。`INTERNET` 和包名派生的权限永远保留；
-- 未声明能力对应的权限与 `<service>` 会在构建时从 APK 清单里移除，Play 的敏感权限审查因此只会看到真正用到的；
-- `{}` 表示"什么可选能力都不需要"，产出只有 `INTERNET` 的清单；
+- 只处理已知可裁剪的权限（通知、媒体、蓝牙、麦克风、前台服务）；`INTERNET` 和包名派生的权限始终保留；
+- 未声明能力对应的权限与 `<service>` 会在构建时从 APK 清单中移除；
+- `{}` 表示未启用任何可选能力，产出只有 `INTERNET` 的清单；
 - 同一份声明会写进 `mio-manifest.json`：`app.info().capabilities` 可读，`features.notify` / `features.storage` 按它报告；
-- `android.foregroundService` 仍然有效；声明 `capabilities.foreground` 等价于同时打开它。
+- `android.foregroundService` 仍然有效；声明 `capabilities.foreground` 等价于打开它。
 
 ## windows
 

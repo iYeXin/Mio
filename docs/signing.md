@@ -10,7 +10,7 @@ Android 与 Windows 的签名机制完全不同，Mio 分别处理。
 修改 APK → zipalign → apksigner sign → apksigner verify → 产物
 ```
 
-`apksigner` 不负责对齐，`zipalign` 不能省。工具缺失时按
+对齐使用 `zipalign`，签名使用 `apksigner`。工具缺失时按
 [工具链](/configuration#android-工具链)自动下载。
 
 ### 调试签名
@@ -76,7 +76,7 @@ npx mio build --platform android --format aab
 apksigner verify --verbose --print-certs build/mio/android/App.apk
 ```
 
-CLI 签名后会自动 verify，不通过不会产出最终文件。
+CLI 签名后会自动 verify；校验失败时构建失败。
 
 ### 16 KB 对齐
 
@@ -155,4 +155,4 @@ exe 依赖 `flutter_windows.dll`、`data/`、`WebView2Loader.dll` 等。
 - 优先用云 KMS 签名，避免私钥落地；
 - 在 CI 中执行 `apksigner verify` 和 `signtool verify` 作为门禁。
 
-仓库的 CI 不包含签名，签名属于发布流水线。
+仓库 CI 不包含签名步骤，发布时在签名流水线中完成。
